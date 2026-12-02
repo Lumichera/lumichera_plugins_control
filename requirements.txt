@@ -1,0 +1,2 @@
+# 本项目 CI 验包工具与静态只读面板生成器仅依赖 Python 3.10+ 标准库，
+# 无需安装 SQLite/FastAPI/认证等旧后台依赖，可在干净的 GitHub Actions 环境中直接运行。
