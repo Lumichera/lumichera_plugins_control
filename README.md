@@ -1,6 +1,6 @@
-# Maizer 插件中心（CI 验包工具与静态只读面板）
+# Lumichera 插件中心（CI 验包工具与静态只读面板）
 
-本仓库为 Maizer / Lumichera 官方插件 Registry 提供两项核心交付物（纯 Python 3.10+ 标准库实现，无旧版 FastAPI 服务、XML 接口、SQLite 数据库、管理员登录或后台密钥依赖）：
+本仓库为  Lumichera 官方插件 Registry 提供两项核心交付物（纯 Python 3.10+ 标准库实现，无旧版 FastAPI 服务、XML 接口、SQLite 数据库、管理员登录或后台密钥依赖）：
 
 1. **独立 CI 验包工具（`verify-release` / `inspect`）**：供 GitHub Actions 在无数据库与无旧密钥的环境中独立校验 `release-assets.json` 与对应 Maizer ZIP 附件，输出机器可读的 JSON 验证报告，并在通过后提取官方目录合规 PNG 图标。
 2. **静态只读面板与生成器（`build-panel` / `preview-panel`）**：基于同一次官方 Registry 发布的公开目录、撤销清单与脱敏校验结果生成可直接部署至 GitHub Pages 的纯静态站点，日常登记、审批与撤销均跳转至 GitHub 完成。
