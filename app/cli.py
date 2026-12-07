@@ -405,7 +405,7 @@ def _cmd_sync_preview(args: argparse.Namespace) -> int:
         ) as result:
             try:
                 _ensure_preview_site_ready(result.site_dir)
-            except FileNotFoundError:
+            except OSError:
                 with lease_active_verified_snapshot(
                     registry_url=args.registry_url,
                     root_path=Path(args.root),

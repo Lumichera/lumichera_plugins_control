@@ -416,6 +416,11 @@ def _ensure_preview_site_ready(site_dir: Path) -> None:
     index_path = site_dir / "index.html"
     if index_path.is_symlink() or not index_path.is_file():
         raise FileNotFoundError(f"静态面板缺少首页文件 index.html: {site_dir}")
+    try:
+        with index_path.open("rb") as fh:
+            fh.read(1)
+    except OSError as exc:
+        raise PermissionError(f"静态面板首页文件不可读 ({index_path}): {exc}") from exc
 
 
 class _SnapshotLease:
@@ -673,16 +678,21 @@ def _sync_and_build_snapshot_impl(
     norm_url = _normalize_registry_url(registry_url)
     root_bytes, root_sha256 = _read_root_bytes(root_path)
 
-    cache_dir = cache_dir.resolve()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    snapshots_dir = cache_dir / "snapshots"
-    snapshots_dir.mkdir(parents=True, exist_ok=True)
-    tmp_parent = cache_dir / ".tmp"
-    tmp_parent.mkdir(parents=True, exist_ok=True)
+    try:
+        cache_dir = cache_dir.resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        snapshots_dir = cache_dir / "snapshots"
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+        tmp_parent = cache_dir / ".tmp"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
 
-    prev_state = _load_matching_state(cache_dir, registry_url=norm_url, root_sha256=root_sha256)
-    tmp_dir = Path(os.path.join(tmp_parent, f"sync-{secrets.token_hex(6)}"))
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+        prev_state = _load_matching_state(cache_dir, registry_url=norm_url, root_sha256=root_sha256)
+        tmp_dir = Path(os.path.join(tmp_parent, f"sync-{secrets.token_hex(6)}"))
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+    except RegistrySyncError:
+        raise
+    except OSError as exc:
+        raise RegistrySyncError(f"初始化本地面板缓存目录失败: {exc}") from exc
 
     created_batch_dir: Path | None = None
     tmp_state: Path | None = None
@@ -964,27 +974,38 @@ def _sync_and_build_snapshot_impl(
         if created_batch_dir is not None and created_batch_dir.exists():
             shutil.rmtree(created_batch_dir, ignore_errors=True)
         reason = str(exc).strip() or f"{type(exc).__name__} (连接或下载异常)"
-        with _cache_commit_lock(cache_dir):
-            fallback = _load_verified_fallback(
-                cache_dir,
-                registry_url=norm_url,
-                root_sha256=root_sha256,
-                fallback_reason=reason,
-            )
-            if fallback is not None:
-                try:
-                    _ensure_preview_site_ready(fallback.site_dir)
-                    if acquire_lease:
-                        parsed = _parse_snapshot_lease_target(fallback.site_dir)
-                        if parsed is not None:
-                            acquired_lease = _open_lease_unlocked(parsed[0], parsed[1])
-                except Exception as lease_exc:
-                    if acquired_lease is not None:
-                        acquired_lease.release()
-                    raise RegistrySyncError(
-                        f"回退快照启动交接失败: {lease_exc}"
-                    ) from lease_exc
-                return fallback, acquired_lease
+        try:
+            with _cache_commit_lock(cache_dir):
+                fallback = _load_verified_fallback(
+                    cache_dir,
+                    registry_url=norm_url,
+                    root_sha256=root_sha256,
+                    fallback_reason=reason,
+                )
+                if fallback is not None:
+                    try:
+                        _ensure_preview_site_ready(fallback.site_dir)
+                        if acquire_lease:
+                            parsed = _parse_snapshot_lease_target(fallback.site_dir)
+                            if parsed is not None:
+                                acquired_lease = _open_lease_unlocked(parsed[0], parsed[1])
+                    except Exception as lease_exc:
+                        if acquired_lease is not None:
+                            acquired_lease.release()
+                            acquired_lease = None
+                        raise RegistrySyncError(
+                            f"回退快照启动交接失败: {lease_exc}"
+                        ) from lease_exc
+                    return fallback, acquired_lease
+        except RegistrySyncError:
+            raise
+        except Exception as lock_exc:
+            if acquired_lease is not None:
+                acquired_lease.release()
+                acquired_lease = None
+            raise RegistrySyncError(
+                f"同步官方签名快照失败，且无法读取或锁定本地缓存 ({lock_exc})。同步失败原因: {reason}"
+            ) from lock_exc
         raise RegistrySyncError(
             f"同步官方签名快照失败，且本地没有可用的已验证缓存快照。失败原因: {reason}"
         ) from exc
@@ -1050,19 +1071,28 @@ def lease_active_verified_snapshot(
     _, root_sha256 = _read_root_bytes(root_path)
     resolved_cache = cache_dir.resolve()
     lease: _SnapshotLease | None = None
-    with _cache_commit_lock(resolved_cache):
-        active = _load_verified_fallback(
-            resolved_cache,
-            registry_url=norm_url,
-            root_sha256=root_sha256,
-            fallback_reason=fallback_reason,
-        )
-        if active is None:
-            raise RegistrySyncError("本地缓存中没有可用的已验证活动快照")
-        _ensure_preview_site_ready(active.site_dir)
-        parsed = _parse_snapshot_lease_target(active.site_dir)
-        if parsed is not None:
-            lease = _open_lease_unlocked(parsed[0], parsed[1])
+    try:
+        with _cache_commit_lock(resolved_cache):
+            active = _load_verified_fallback(
+                resolved_cache,
+                registry_url=norm_url,
+                root_sha256=root_sha256,
+                fallback_reason=fallback_reason,
+            )
+            if active is None:
+                raise RegistrySyncError("本地缓存中没有可用的已验证活动快照")
+            _ensure_preview_site_ready(active.site_dir)
+            parsed = _parse_snapshot_lease_target(active.site_dir)
+            if parsed is not None:
+                lease = _open_lease_unlocked(parsed[0], parsed[1])
+    except RegistrySyncError:
+        if lease is not None:
+            lease.release()
+        raise
+    except Exception as exc:
+        if lease is not None:
+            lease.release()
+        raise RegistrySyncError(f"无法锁定或校验当前活动缓存快照: {exc}") from exc
     try:
         yield active
     finally:

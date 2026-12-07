@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
+import ctypes
 import functools
 import hashlib
 import http.server
@@ -73,6 +75,53 @@ from app.registry_sync import (
     sync_and_build_snapshot,
     synced_preview_snapshot,
 )
+
+
+@contextlib.contextmanager
+def _exclusive_lock_file(path: Path):
+    """以独占模式（Windows FileShare.None）锁定已有文件，并在退出时释放。"""
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(
+            str(path),
+            0x80000000 | 0x40000000,  # GENERIC_READ | GENERIC_WRITE
+            0,  # FileShare.None
+            None,
+            3,  # OPEN_EXISTING
+            0x80,  # FILE_ATTRIBUTE_NORMAL
+            None,
+        )
+        if not handle or handle == invalid_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        target = path.resolve()
+        real_path_open = Path.open
+
+        def _deny_open(self: Path, *args, **kwargs):
+            if self.resolve() == target:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_path_open(self, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", _deny_open):
+            yield
 
 
 def _make_catalog(revision: int, version: str = "1.0.0", release_id: int = 464333270) -> bytes:
@@ -930,6 +979,127 @@ class RegistrySyncPreviewTest(unittest.TestCase):
                 rc = main(["preview-panel", "--dir", str(missing_site), "--port", "0"])
             self.assertEqual(rc, 1)
             self.assertNotIn("静态只读面板本地预览:", out_buf.getvalue())
+
+    def test_preview_refuses_to_start_when_index_html_unreadable(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            (base / "cat.json").write_bytes(_make_catalog(1))
+            (base / "rev.json").write_bytes(_make_revocations(1))
+            cache_dir = base / "cache"
+            site_dir = cache_dir / "snapshots" / "batch-locked" / "site"
+
+            build_out = io.StringIO()
+            with redirect_stdout(build_out):
+                rc_build = main([
+                    "build-panel",
+                    "--catalog", str(base / "cat.json"),
+                    "--revocations", str(base / "rev.json"),
+                    "--output-dir", str(site_dir),
+                ])
+            self.assertEqual(rc_build, 0)
+
+            index_path = site_dir / "index.html"
+            with _exclusive_lock_file(index_path):
+                with self.assertRaises(PermissionError):
+                    with hold_snapshot_lease(site_dir):
+                        pass
+                self.assertEqual(_active_leased_batches(cache_dir), set())
+
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc = main(["preview-panel", "--dir", str(site_dir), "--port", "0"])
+                self.assertEqual(rc, 1)
+                self.assertNotIn("静态只读面板本地预览:", out_buf.getvalue())
+                self.assertIn("静态面板预览启动失败:", err_buf.getvalue())
+                self.assertNotIn("Traceback", err_buf.getvalue())
+
+            with hold_snapshot_lease(site_dir):
+                self.assertIn("batch-locked", _active_leased_batches(cache_dir))
+            self.assertEqual(_active_leased_batches(cache_dir), set())
+
+    def test_offline_sync_when_commit_lock_unopenable_returns_clean_json_and_text_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+            repo.publish(_make_catalog(1, version="1.0.0", release_id=464333270), _make_revocations(1))
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            url = f"http://127.0.0.1:{port}"
+
+            handler = functools.partial(_SilentHandler, directory=str(site_dir))
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                res1 = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                self.assertFalse(res1.used_fallback)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            commit_lock_path = cache_dir / ".commit.lock"
+            self.assertTrue(commit_lock_path.is_file())
+
+            with _exclusive_lock_file(commit_lock_path):
+                out_json = io.StringIO()
+                err_json = io.StringIO()
+                with redirect_stdout(out_json), redirect_stderr(err_json):
+                    rc_json = main([
+                        "sync-preview",
+                        "--sync-only",
+                        "--json",
+                        "--registry-url", url,
+                        "--root", str(root_path),
+                        "--cache-dir", str(cache_dir),
+                    ])
+                self.assertEqual(rc_json, 1)
+                self.assertEqual(err_json.getvalue(), "")
+                self.assertNotIn("Traceback", out_json.getvalue())
+                payload = json.loads(out_json.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertIn("无法读取或锁定本地缓存", payload["error"])
+                self.assertIn("同步失败原因", payload["error"])
+
+                out_text = io.StringIO()
+                err_text = io.StringIO()
+                with redirect_stdout(out_text), redirect_stderr(err_text):
+                    rc_text = main([
+                        "sync-preview",
+                        "--sync-only",
+                        "--registry-url", url,
+                        "--root", str(root_path),
+                        "--cache-dir", str(cache_dir),
+                    ])
+                self.assertEqual(rc_text, 1)
+                self.assertEqual(out_text.getvalue(), "")
+                self.assertTrue(err_text.getvalue().startswith("错误: "))
+                self.assertNotIn("Traceback", err_text.getvalue())
+
+            # Once lock is released, committed cache remains intact and offline fallback succeeds.
+            out_ok = io.StringIO()
+            err_ok = io.StringIO()
+            with redirect_stdout(out_ok), redirect_stderr(err_ok):
+                rc_ok = main([
+                    "sync-preview",
+                    "--sync-only",
+                    "--json",
+                    "--registry-url", url,
+                    "--root", str(root_path),
+                    "--cache-dir", str(cache_dir),
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(err_ok.getvalue(), "")
+            ok_payload = json.loads(out_ok.getvalue())
+            self.assertTrue(ok_payload["ok"])
+            self.assertTrue(ok_payload["used_fallback"])
+            self.assertEqual(ok_payload["snapshot_id"], res1.snapshot_id)
 
     def test_offline_cli_commands_do_not_require_tuf_dependency(self):
         real_import = builtins.__import__
