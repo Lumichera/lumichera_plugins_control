@@ -132,7 +132,18 @@ def _load_matching_state(cache_dir: Path, *, registry_url: str, root_sha256: str
 
 def _read_meta_version(meta_dir: Path, role: str) -> int:
     path = meta_dir / f"{role}.json"
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink():
+        if role != "root":
+            raise RuntimeError(f"缺少已验证 TUF {role}.json")
+        try:
+            meta_root = meta_dir.resolve(strict=True)
+            path = path.resolve(strict=True)
+            path.relative_to(meta_root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"无效的已验证 TUF {role}.json 链接") from exc
+        if not path.is_file():
+            raise RuntimeError(f"缺少已验证 TUF {role}.json")
+    elif not path.is_file():
         raise RuntimeError(f"缺少已验证 TUF {role}.json")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
