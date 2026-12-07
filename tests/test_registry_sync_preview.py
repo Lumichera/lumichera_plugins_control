@@ -10,6 +10,7 @@ import os
 import tempfile
 import threading
 import unittest
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,7 +59,7 @@ class _PureEd25519Signer(Signer):
 
 from app.cli import main
 from app.panel_builder import build_panel, verify_panel_output
-from app.registry_sync import RegistrySyncError, sync_and_build_snapshot
+from app.registry_sync import RegistrySyncError, hold_snapshot_lease, sync_and_build_snapshot
 
 
 def _make_catalog(revision: int, version: str = "1.0.0", release_id: int = 464333270) -> bytes:
@@ -254,8 +255,10 @@ class RegistrySyncPreviewTest(unittest.TestCase):
                 self.assertEqual(res1.catalog_revision, 1)
                 self.assertEqual(res1.revocations_revision, 1)
                 self.assertEqual(res1.targets_version, 1)
-                self.assertTrue((cache_dir / "tuf-metadata" / "timestamp.json").is_file())
                 self.assertTrue((cache_dir / "state.json").is_file())
+                state1 = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state1["schema_version"], 2)
+                self.assertTrue((cache_dir / "snapshots" / state1["active_metadata_dir"] / "timestamp.json").is_file())
                 verify_panel_output(res1.site_dir, expected_catalog_bytes=cat1, expected_revocations_bytes=rev1)
 
                 # 2. Second sync with bumped catalog & revocation revisions updates local snapshot
@@ -356,6 +359,160 @@ class RegistrySyncPreviewTest(unittest.TestCase):
                 ])
             self.assertEqual(rc, 1)
             self.assertIn("错误", stderr_buf.getvalue())
+
+    def test_running_preview_survives_repeat_and_newer_syncs(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            cat1 = _make_catalog(1, version="1.0.0", release_id=464333270)
+            rev1 = _make_revocations(1)
+            repo.publish(cat1, rev1)
+
+            server, url = _start_static_server(site_dir)
+            try:
+                res1 = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+                first_site_dir = res1.site_dir
+                first_batch_dir = first_site_dir.parent
+
+                with hold_snapshot_lease(first_site_dir):
+                    preview_srv, preview_url = _start_static_server(first_site_dir)
+                    try:
+                        with urllib.request.urlopen(f"{preview_url}/index.html", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+
+                        # 1. Repeat sync on identical snapshot reuses the exact same site_dir
+                        res1_repeat = sync_and_build_snapshot(
+                            registry_url=url,
+                            root_path=root_path,
+                            cache_dir=cache_dir,
+                        )
+                        self.assertEqual(res1_repeat.site_dir, first_site_dir)
+                        with urllib.request.urlopen(f"{preview_url}/index.html", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+
+                        # 2. Publish & sync multiple newer snapshots beyond keep_recent=2
+                        latest_res = res1_repeat
+                        for rev_num in (2, 3, 4, 5):
+                            cat_n = _make_catalog(rev_num, version=f"1.0.{rev_num - 1}", release_id=464333270 + rev_num)
+                            rev_n = _make_revocations(rev_num)
+                            repo.publish(cat_n, rev_n)
+                            latest_res = sync_and_build_snapshot(
+                                registry_url=url,
+                                root_path=root_path,
+                                cache_dir=cache_dir,
+                            )
+
+                        # Running preview on snapshot 1 STILL returns HTTP 200
+                        self.assertTrue(first_batch_dir.is_dir())
+                        with urllib.request.urlopen(f"{preview_url}/index.html", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                        with urllib.request.urlopen(f"{preview_url}/data/catalog.json", timeout=5) as resp:
+                            self.assertEqual(json.loads(resp.read().decode("utf-8"))["revision"], 1)
+
+                        # New sync/session points to latest snapshot 5
+                        self.assertEqual(latest_res.catalog_revision, 5)
+                        state = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                        self.assertEqual(state["catalog"]["revision"], 5)
+                    finally:
+                        preview_srv.shutdown()
+                        preview_srv.server_close()
+
+                # After lease is released, another newer sync eventually prunes unleased old batch 1
+                cat6 = _make_catalog(6, version="1.0.5", release_id=464333276)
+                repo.publish(cat6, _make_revocations(6))
+                res6 = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+                self.assertEqual(res6.catalog_revision, 6)
+                self.assertFalse(first_batch_dir.exists())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_atomic_state_switch_failure_preserves_matching_metadata_and_site(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            cat1 = _make_catalog(1, version="1.0.0", release_id=464333270)
+            rev1 = _make_revocations(1)
+            repo.publish(cat1, rev1)
+
+            server, url = _start_static_server(site_dir)
+            try:
+                res1 = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+                self.assertFalse(res1.used_fallback)
+                self.assertEqual(res1.targets_version, 1)
+                state_before = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                snapshots_before = {p.name for p in (cache_dir / "snapshots").iterdir()}
+
+                # Publish snapshot 2, but simulate failure right when switching active state pointer
+                cat2 = _make_catalog(2, version="1.0.1", release_id=464333271)
+                rev2 = _make_revocations(2)
+                repo.publish(cat2, rev2)
+
+                with mock.patch("app.registry_sync.os.replace", side_effect=OSError("simulated atomic switch failure")):
+                    res_fail = sync_and_build_snapshot(
+                        registry_url=url,
+                        root_path=root_path,
+                        cache_dir=cache_dir,
+                    )
+                self.assertTrue(res_fail.used_fallback)
+                self.assertEqual(res_fail.catalog_revision, 1)
+                self.assertEqual(res_fail.targets_version, 1)
+                self.assertEqual(res_fail.site_dir, res1.site_dir)
+
+                # state.json, site/, and tuf-metadata/ must all remain on batch 1, with uncommitted dir cleaned up
+                state_after_fail = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state_after_fail, state_before)
+                self.assertEqual({p.name for p in (cache_dir / "snapshots").iterdir()}, snapshots_before)
+                meta_targets = json.loads(
+                    (cache_dir / "snapshots" / state_after_fail["active_metadata_dir"] / "targets.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(meta_targets["signed"]["version"], 1)
+
+                # Retry without fault -> cleanly upgrades to batch 2
+                res2 = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+                self.assertFalse(res2.used_fallback)
+                self.assertEqual(res2.catalog_revision, 2)
+                self.assertEqual(res2.targets_version, 2)
+                state_after_ok = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                meta_targets_2 = json.loads(
+                    (cache_dir / "snapshots" / state_after_ok["active_metadata_dir"] / "targets.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(meta_targets_2["signed"]["version"], 2)
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_offline_cli_commands_do_not_require_tuf_dependency(self):
         real_import = builtins.__import__

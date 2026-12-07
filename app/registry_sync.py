@@ -2,24 +2,27 @@
 
 本模块将第三方 ``tuf``（python-tuf）依赖限定在同步函数内部惰性导入，
 确保 CI 验包（``verify-release`` / ``inspect`` / ``hash``）与静态面板生成
-（``build-panel`` / ``preview-panel``）保持零第三方依赖。
+（``build-panel`` / ``preview-panel`` / ``verify-panel``）保持零第三方依赖。
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
 import os
 import secrets
 import shutil
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
 
 from app.panel_builder import (
+    PANEL_ASSETS_DIR,
     PanelBuildError,
     build_panel,
     validate_signed_catalog,
@@ -73,6 +76,40 @@ def _read_root_bytes(root_path: Path) -> tuple[bytes, str]:
     return raw, hashlib.sha256(raw).hexdigest()
 
 
+def _is_safe_rel_subpath(raw: Any) -> Path | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    norm = raw.strip().replace("\\", "/")
+    if not norm or norm.startswith("/") or ":" in norm:
+        return None
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return Path(*parts)
+
+
+def _resolve_state_paths(cache_dir: Path, state: dict[str, Any]) -> tuple[Path, Path, set[str]] | None:
+    snapshots_dir = cache_dir / "snapshots"
+    schema_ver = state.get("schema_version")
+    if schema_ver == 2:
+        site_rel = _is_safe_rel_subpath(state.get("active_site_dir"))
+        meta_rel = _is_safe_rel_subpath(state.get("active_metadata_dir"))
+        if site_rel is None or meta_rel is None:
+            return None
+        site_dir = snapshots_dir / site_rel
+        meta_dir = snapshots_dir / meta_rel
+        keep_batches = {site_rel.parts[0], meta_rel.parts[0]}
+        return site_dir, meta_dir, keep_batches
+    if schema_ver == 1:
+        site_rel = _is_safe_rel_subpath(state.get("active_snapshot_dir"))
+        if site_rel is None:
+            return None
+        site_dir = snapshots_dir / site_rel
+        meta_dir = cache_dir / "tuf-metadata"
+        return site_dir, meta_dir, {site_rel.parts[0]}
+    return None
+
+
 def _load_matching_state(cache_dir: Path, *, registry_url: str, root_sha256: str) -> dict[str, Any] | None:
     state_path = cache_dir / "state.json"
     if state_path.is_symlink() or not state_path.is_file():
@@ -81,7 +118,7 @@ def _load_matching_state(cache_dir: Path, *, registry_url: str, root_sha256: str
         doc = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+    if not isinstance(doc, dict) or doc.get("schema_version") not in {1, 2}:
         return None
     if doc.get("registry_url") != registry_url or doc.get("root_sha256") != root_sha256:
         return None
@@ -90,6 +127,8 @@ def _load_matching_state(cache_dir: Path, *, registry_url: str, root_sha256: str
 
 def _read_meta_version(meta_dir: Path, role: str) -> int:
     path = meta_dir / f"{role}.json"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"缺少已验证 TUF {role}.json")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         ver = doc["signed"]["version"]
@@ -98,6 +137,38 @@ def _read_meta_version(meta_dir: Path, role: str) -> int:
     if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
         raise RuntimeError(f"TUF {role}.json 版本号无效: {ver!r}")
     return ver
+
+
+def _read_all_role_versions(meta_dir: Path) -> dict[str, int]:
+    return {
+        role: _read_meta_version(meta_dir, role)
+        for role in ("root", "targets", "snapshot", "timestamp")
+    }
+
+
+def _meta_matches_state(meta_dir: Path, state: dict[str, Any]) -> bool:
+    if meta_dir.is_symlink() or not meta_dir.is_dir():
+        return False
+    try:
+        versions = _read_all_role_versions(meta_dir)
+    except RuntimeError:
+        return False
+    for role, ver in versions.items():
+        if state.get(f"{role}_version") != ver:
+            return False
+    return True
+
+
+def _panel_assets_fingerprint() -> str:
+    h = hashlib.sha256()
+    for name in ("index.html", "panel.css", "panel.js", "placeholder-icon.svg"):
+        asset_path = PANEL_ASSETS_DIR / name
+        data = asset_path.read_bytes()
+        h.update(name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(hashlib.sha256(data).hexdigest().encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
 
 
 def _download_verified_target(updater: Any, target_name: str, staged_targets: Path) -> bytes:
@@ -185,8 +256,10 @@ def _safe_icon_subpath(raw_path: str) -> Path | None:
     return Path(*parts)
 
 
-def _download_optional_icons(updater: Any, catalog_doc: dict[str, Any], icons_dir: Path) -> bool:
-    downloaded_any = False
+def _download_optional_icons(
+    updater: Any, catalog_doc: dict[str, Any], icons_dir: Path
+) -> list[list[str]]:
+    downloaded: list[list[str]] = []
     for plugin in catalog_doc.get("plugins") or []:
         if not isinstance(plugin, dict):
             continue
@@ -213,46 +286,142 @@ def _download_optional_icons(updater: Any, catalog_doc: dict[str, Any], icons_di
             if info.length is not None and len(data) != info.length:
                 dest.unlink(missing_ok=True)
                 continue
+            valid_hashes = True
             for algo, expected in (info.hashes or {}).items():
                 if hashlib.new(algo, data).hexdigest() != expected:
                     dest.unlink(missing_ok=True)
-                    data = b""
+                    valid_hashes = False
                     break
-            if data:
-                downloaded_any = True
+            if valid_hashes and data:
+                downloaded.append([target_name, hashlib.sha256(data).hexdigest()])
         except Exception:
             continue
-    return downloaded_any
+    downloaded.sort()
+    return downloaded
 
 
-def _swap_dir_windows_safe(src_dir: Path, dst_dir: Path, backup_dir: Path) -> None:
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir, ignore_errors=True)
-    moved_old = False
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        process_query_limited_info = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+        if not handle:
+            return ctypes.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return True
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
     try:
-        if dst_dir.exists():
-            shutil.move(str(dst_dir), str(backup_dir))
-            moved_old = True
-        shutil.move(str(src_dir), str(dst_dir))
-    except Exception:
-        if moved_old and not dst_dir.exists() and backup_dir.exists():
-            shutil.move(str(backup_dir), str(dst_dir))
-        raise
-    else:
-        if moved_old and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
 
 
-def _prune_old_snapshots(snapshots_dir: Path, keep_name: str) -> None:
+@contextlib.contextmanager
+def hold_snapshot_lease(site_dir: Path) -> Iterator[None]:
+    """为正在运行的本地预览进程持有对应快照批次的租约，防止同步清理删除服务目录。"""
+    resolved = site_dir.resolve()
+    if resolved.name != "site" or resolved.parent.parent.name != "snapshots":
+        yield
+        return
+
+    batch_name = resolved.parent.name
+    cache_dir = resolved.parent.parent.parent
+    leases_dir = cache_dir / "leases"
+    leases_dir.mkdir(parents=True, exist_ok=True)
+    lease_path = leases_dir / f"{batch_name}.{os.getpid()}.{secrets.token_hex(4)}.lease"
+    handle = lease_path.open("w", encoding="utf-8")
+    try:
+        handle.write(json.dumps({"pid": os.getpid(), "batch": batch_name}, ensure_ascii=False))
+        handle.flush()
+        yield
+    finally:
+        try:
+            handle.close()
+        finally:
+            try:
+                lease_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _active_leased_batches(cache_dir: Path) -> set[str]:
+    leases_dir = cache_dir / "leases"
+    if not leases_dir.is_dir():
+        return set()
+    active: set[str] = set()
+    for lease_file in leases_dir.iterdir():
+        if not lease_file.is_file() or lease_file.suffix != ".lease":
+            continue
+        try:
+            doc = json.loads(lease_file.read_text(encoding="utf-8"))
+            pid = doc.get("pid")
+            batch = doc.get("batch")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(batch, str) or not batch:
+            continue
+        if _is_pid_alive(pid):
+            active.add(batch)
+        else:
+            try:
+                lease_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return active
+
+
+def _prune_old_snapshots(
+    cache_dir: Path,
+    *,
+    keep_batches: set[str],
+    keep_recent: int = 2,
+) -> None:
+    snapshots_dir = cache_dir / "snapshots"
     if not snapshots_dir.is_dir():
         return
+    protected = set(keep_batches) | _active_leased_batches(cache_dir)
+
+    candidates: list[tuple[int, str, Path]] = []
     for entry in snapshots_dir.iterdir():
-        if entry.name == keep_name:
+        if entry.name in protected:
             continue
         if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry, ignore_errors=True)
+            try:
+                mtime_ns = entry.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            candidates.append((mtime_ns, entry.name, entry))
         else:
-            entry.unlink(missing_ok=True)
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if keep_recent > 0:
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        to_delete = [entry for _, _, entry in candidates[keep_recent:]]
+    else:
+        to_delete = [entry for _, _, entry in candidates]
+
+    for entry in to_delete:
+        try:
+            shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _load_verified_fallback(
@@ -265,14 +434,17 @@ def _load_verified_fallback(
     state = _load_matching_state(cache_dir, registry_url=registry_url, root_sha256=root_sha256)
     if state is None:
         return None
-    active_name = state.get("active_snapshot_dir")
-    if not isinstance(active_name, str) or not active_name or "/" in active_name or "\\" in active_name or ".." in active_name:
+    resolved = _resolve_state_paths(cache_dir, state)
+    if resolved is None:
         return None
-    snapshots_dir = cache_dir / "snapshots"
-    site_dir = snapshots_dir / active_name
+    site_dir, meta_dir, _ = resolved
+
     try:
         verified = verify_panel_output(site_dir)
     except PanelBuildError:
+        return None
+
+    if not _meta_matches_state(meta_dir, state):
         return None
 
     cat_state = state.get("catalog")
@@ -314,6 +486,58 @@ def _load_verified_fallback(
     )
 
 
+def _can_reuse_previous_site(
+    cache_dir: Path,
+    prev_state: dict[str, Any] | None,
+    *,
+    cat_bytes: bytes,
+    cat_rev: int,
+    rev_bytes: bytes,
+    rev_rev: int,
+    build_config: dict[str, Any],
+) -> tuple[Path, Path, str, dict[str, Any]] | None:
+    if prev_state is None or prev_state.get("schema_version") != 2:
+        return None
+    if prev_state.get("build_config") != build_config:
+        return None
+
+    resolved = _resolve_state_paths(cache_dir, prev_state)
+    if resolved is None:
+        return None
+    prev_site_dir, prev_meta_dir, _ = resolved
+
+    cat_sha256 = hashlib.sha256(cat_bytes).hexdigest()
+    cat_sha512 = hashlib.sha512(cat_bytes).hexdigest()
+    rev_sha256 = hashlib.sha256(rev_bytes).hexdigest()
+    rev_sha512 = hashlib.sha512(rev_bytes).hexdigest()
+
+    prev_cat = prev_state.get("catalog") or {}
+    prev_rev = prev_state.get("revocations") or {}
+    if (
+        prev_cat.get("revision") != cat_rev
+        or prev_cat.get("sha256") != cat_sha256
+        or prev_cat.get("sha512") != cat_sha512
+        or prev_cat.get("size") != len(cat_bytes)
+        or prev_rev.get("revision") != rev_rev
+        or prev_rev.get("sha256") != rev_sha256
+        or prev_rev.get("sha512") != rev_sha512
+        or prev_rev.get("size") != len(rev_bytes)
+    ):
+        return None
+
+    try:
+        verified = verify_panel_output(
+            prev_site_dir,
+            expected_catalog_bytes=cat_bytes,
+            expected_revocations_bytes=rev_bytes,
+        )
+    except PanelBuildError:
+        return None
+
+    site_rel = str(prev_state["active_site_dir"])
+    return prev_site_dir, prev_meta_dir, site_rel, verified
+
+
 def sync_and_build_snapshot(
     *,
     registry_url: str,
@@ -337,6 +561,9 @@ def sync_and_build_snapshot(
     tmp_dir = Path(os.path.join(tmp_parent, f"sync-{secrets.token_hex(6)}"))
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
+    created_batch_dir: Path | None = None
+    tmp_state: Path | None = None
+
     try:
         try:
             from tuf.ngclient import Updater
@@ -352,17 +579,16 @@ def sync_and_build_snapshot(
         staged_targets.mkdir(parents=True, exist_ok=True)
         staged_icons.mkdir(parents=True, exist_ok=True)
 
-        cached_meta_dir = cache_dir / "tuf-metadata"
-        use_cached_meta = (
-            prev_state is not None
-            and not cached_meta_dir.is_symlink()
-            and cached_meta_dir.is_dir()
-            and (cached_meta_dir / "root.json").is_file()
-        )
+        prev_meta_dir: Path | None = None
+        if prev_state is not None:
+            resolved_prev = _resolve_state_paths(cache_dir, prev_state)
+            if resolved_prev is not None and _meta_matches_state(resolved_prev[1], prev_state):
+                prev_meta_dir = resolved_prev[1]
+
         params = inspect.signature(Updater.__init__).parameters
         updater_kwargs: dict[str, Any] = {}
-        if use_cached_meta:
-            shutil.copytree(cached_meta_dir, staged_meta)
+        if prev_meta_dir is not None and (prev_meta_dir / "root.json").is_file():
+            shutil.copytree(prev_meta_dir, staged_meta)
             if "bootstrap" in params:
                 updater_kwargs["bootstrap"] = None
         else:
@@ -384,11 +610,7 @@ def sync_and_build_snapshot(
 
         cat_bytes = _download_verified_target(updater, "catalog.json", staged_targets)
         rev_bytes = _download_verified_target(updater, "revocations.json", staged_targets)
-
-        role_versions = {
-            role: _read_meta_version(staged_meta, role)
-            for role in ("root", "targets", "snapshot", "timestamp")
-        }
+        role_versions = _read_all_role_versions(staged_meta)
 
         catalog_doc = json.loads(cat_bytes.decode("utf-8-sig"))
         revocations_doc = json.loads(rev_bytes.decode("utf-8-sig"))
@@ -404,51 +626,108 @@ def sync_and_build_snapshot(
             rev_bytes=rev_bytes,
         )
 
-        has_icons = _download_optional_icons(updater, catalog_doc, staged_icons)
-        synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        icons_fingerprint = _download_optional_icons(updater, catalog_doc, staged_icons)
+        build_config = {
+            "registry_repo": registry_repo.strip(),
+            "site_title": site_title,
+            "panel_assets_sha256": _panel_assets_fingerprint(),
+            "icons": icons_fingerprint,
+        }
 
-        cat_file = staged_targets / "catalog.json"
-        rev_file = staged_targets / "revocations.json"
-        cat_file.write_bytes(cat_bytes)
-        rev_file.write_bytes(rev_bytes)
-
-        build_panel(
-            catalog_path=cat_file,
-            revocations_path=rev_file,
-            output_dir=staged_site,
-            icons_dir=staged_icons if has_icons else None,
-            registry_repo=registry_repo,
-            site_title=site_title,
-            published_at=synced_at,
-        )
-        verified = verify_panel_output(
-            staged_site,
-            expected_catalog_bytes=cat_bytes,
-            expected_revocations_bytes=rev_bytes,
+        reused = _can_reuse_previous_site(
+            cache_dir,
+            prev_state,
+            cat_bytes=cat_bytes,
+            cat_rev=cat_stats["revision"],
+            rev_bytes=rev_bytes,
+            rev_rev=rev_stats["revision"],
+            build_config=build_config,
         )
 
-        cat_sha256 = verified["catalog_sha256"]
-        rev_sha256 = verified["revocations_sha256"]
-        snapshot_id = f"cat-{cat_sha256[:12]}-rev-{rev_sha256[:12]}"
-        utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        final_dir_name = f"{snapshot_id}-{utc_stamp}-{secrets.token_hex(3)}"
-        final_site_dir = snapshots_dir / final_dir_name
+        if reused is not None and prev_state is not None:
+            prev_site_dir, prev_meta_dir_reused, prev_site_rel, verified = reused
+            roles_unchanged = all(
+                prev_state.get(f"{role}_version") == role_versions[role]
+                for role in ("root", "targets", "snapshot", "timestamp")
+            )
+            if roles_unchanged and _meta_matches_state(prev_meta_dir_reused, prev_state):
+                keep_batches = _resolve_state_paths(cache_dir, prev_state)[2]  # type: ignore[index]
+                _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
+                return SyncResult(
+                    site_dir=prev_site_dir,
+                    used_fallback=False,
+                    snapshot_id=str(prev_state["snapshot_id"]),
+                    catalog_revision=verified["catalog_revision"],
+                    revocations_revision=verified["revocations_revision"],
+                    catalog_sha256=verified["catalog_sha256"],
+                    catalog_sha512=verified["catalog_sha512"],
+                    revocations_sha256=verified["revocations_sha256"],
+                    revocations_sha512=verified["revocations_sha512"],
+                    targets_version=role_versions["targets"],
+                    snapshot_version=role_versions["snapshot"],
+                    timestamp_version=role_versions["timestamp"],
+                    root_version=role_versions["root"],
+                    synced_at=str(prev_state.get("synced_at") or ""),
+                )
 
-        shutil.move(str(staged_site), str(final_site_dir))
+            snapshot_id = str(prev_state["snapshot_id"])
+            synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            meta_batch_name = f"meta-{snapshot_id}-{utc_stamp}-{time.time_ns()}-{secrets.token_hex(3)}"
+            created_batch_dir = snapshots_dir / meta_batch_name
+            created_batch_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(staged_meta), str(created_batch_dir / "tuf-metadata"))
 
-        meta_next = cache_dir / "tuf-metadata.next"
-        meta_bak = cache_dir / "tuf-metadata.bak"
-        if meta_next.exists():
-            shutil.rmtree(meta_next, ignore_errors=True)
-        shutil.copytree(staged_meta, meta_next)
-        _swap_dir_windows_safe(meta_next, cached_meta_dir, meta_bak)
+            active_site_dir = prev_site_dir
+            active_site_rel = prev_site_rel
+            active_meta_rel = f"{meta_batch_name}/tuf-metadata"
+            keep_batches = {Path(prev_site_rel).parts[0], meta_batch_name}
+        else:
+            synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            cat_file = staged_targets / "catalog.json"
+            rev_file = staged_targets / "revocations.json"
+            cat_file.write_bytes(cat_bytes)
+            rev_file.write_bytes(rev_bytes)
+
+            build_panel(
+                catalog_path=cat_file,
+                revocations_path=rev_file,
+                output_dir=staged_site,
+                icons_dir=staged_icons if icons_fingerprint else None,
+                registry_repo=registry_repo,
+                site_title=site_title,
+                published_at=synced_at,
+            )
+            verified = verify_panel_output(
+                staged_site,
+                expected_catalog_bytes=cat_bytes,
+                expected_revocations_bytes=rev_bytes,
+            )
+
+            cat_sha256 = verified["catalog_sha256"]
+            rev_sha256 = verified["revocations_sha256"]
+            snapshot_id = f"cat-{cat_sha256[:12]}-rev-{rev_sha256[:12]}"
+            utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            batch_name = f"{snapshot_id}-{utc_stamp}-{time.time_ns()}-{secrets.token_hex(3)}"
+            created_batch_dir = snapshots_dir / batch_name
+            created_batch_dir.mkdir(parents=True, exist_ok=True)
+
+            shutil.move(str(staged_site), str(created_batch_dir / "site"))
+            shutil.move(str(staged_meta), str(created_batch_dir / "tuf-metadata"))
+
+            active_site_dir = created_batch_dir / "site"
+            active_site_rel = f"{batch_name}/site"
+            active_meta_rel = f"{batch_name}/tuf-metadata"
+            keep_batches = {batch_name}
 
         state_payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "registry_url": norm_url,
             "root_sha256": root_sha256,
             "snapshot_id": snapshot_id,
-            "active_snapshot_dir": final_dir_name,
+            "active_site_dir": active_site_rel,
+            "active_metadata_dir": active_meta_rel,
+            "build_config": build_config,
             "root_version": role_versions["root"],
             "targets_version": role_versions["targets"],
             "snapshot_version": role_versions["snapshot"],
@@ -470,11 +749,13 @@ def sync_and_build_snapshot(
         tmp_state = cache_dir / f"state.json.tmp-{secrets.token_hex(4)}"
         tmp_state.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_state, cache_dir / "state.json")
+        tmp_state = None
+        created_batch_dir = None
 
-        _prune_old_snapshots(snapshots_dir, final_dir_name)
+        _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
 
         return SyncResult(
-            site_dir=final_site_dir,
+            site_dir=active_site_dir,
             used_fallback=False,
             snapshot_id=snapshot_id,
             catalog_revision=verified["catalog_revision"],
@@ -490,6 +771,13 @@ def sync_and_build_snapshot(
             synced_at=synced_at,
         )
     except Exception as exc:
+        if tmp_state is not None:
+            try:
+                tmp_state.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if created_batch_dir is not None and created_batch_dir.exists():
+            shutil.rmtree(created_batch_dir, ignore_errors=True)
         reason = str(exc).strip() or f"{type(exc).__name__} (连接或下载异常)"
         fallback = _load_verified_fallback(
             cache_dir,

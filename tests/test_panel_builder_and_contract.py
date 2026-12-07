@@ -306,6 +306,62 @@ class PanelBuilderAndContractTest(unittest.TestCase):
             with self.assertRaises(PanelBuildError):
                 verify_panel_output(out_b)
 
+    def test_verify_panel_rejects_modified_browser_urls_and_cli_works(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            cat_bytes = json.dumps(_sample_catalog(1), ensure_ascii=False).encode("utf-8")
+            rev_bytes = json.dumps(_sample_revocations(1), ensure_ascii=False).encode("utf-8")
+            cat_path = base / "cat.json"
+            rev_path = base / "rev.json"
+            cat_path.write_bytes(cat_bytes)
+            rev_path.write_bytes(rev_bytes)
+
+            out = base / "dist"
+            build_panel(catalog_path=cat_path, revocations_path=rev_path, output_dir=out)
+
+            # Valid verify-panel CLI succeeds
+            ok_buf = io.StringIO()
+            with redirect_stdout(ok_buf):
+                rc_ok = main([
+                    "verify-panel",
+                    "--dir", str(out),
+                    "--catalog", str(cat_path),
+                    "--revocations", str(rev_path),
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(ok_buf.getvalue())["ok"])
+
+            # Mutating any browser-loaded URL in panel-config.json must fail both API and CLI
+            cfg_path = out / "panel-config.json"
+            orig_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for key, bad_val in (
+                ("catalog_url", "./data/catalog-v2.json"),
+                ("revocations_url", "./data/revocations-v2.json"),
+                ("verifications_url", "./data/verifications-v2.json"),
+                ("panel_meta_url", "./data/panel-meta-v2.json"),
+                ("icons_base_url", "./other-icons/"),
+            ):
+                bad_cfg = dict(orig_cfg)
+                bad_cfg[key] = bad_val
+                cfg_path.write_text(json.dumps(bad_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                with self.assertRaises(PanelBuildError):
+                    verify_panel_output(out)
+                err_buf = io.StringIO()
+                with redirect_stdout(err_buf):
+                    rc_bad = main(["verify-panel", "--dir", str(out)])
+                self.assertEqual(rc_bad, 1)
+                self.assertFalse(json.loads(err_buf.getvalue())["ok"])
+
+            # Restore valid config, verify mismatched expected target file fails CLI
+            cfg_path.write_text(json.dumps(orig_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            bad_cat_path = base / "other-cat.json"
+            bad_cat_path.write_bytes(json.dumps(_sample_catalog(2), ensure_ascii=False).encode("utf-8"))
+            mismatch_buf = io.StringIO()
+            with redirect_stdout(mismatch_buf):
+                rc_mis = main(["verify-panel", "--dir", str(out), "--catalog", str(bad_cat_path)])
+            self.assertEqual(rc_mis, 1)
+            self.assertFalse(json.loads(mismatch_buf.getvalue())["ok"])
+
     def test_icons_and_public_verifications_correlation_and_conflict(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

@@ -52,6 +52,14 @@ from app.verifier import (
 
 PANEL_ASSETS_DIR = Path(__file__).resolve().parent / "panel_assets"
 
+EXPECTED_PANEL_CONFIG_URLS = {
+    "catalog_url": "./data/catalog.json",
+    "revocations_url": "./data/revocations.json",
+    "verifications_url": "./data/verifications.json",
+    "panel_meta_url": "./data/panel-meta.json",
+    "icons_base_url": "./",
+}
+
 _SHA1_LOWER_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -892,11 +900,25 @@ def verify_panel_output(
         raw_files[rel] = _read_regular_file(panel_dir / rel, rel)
 
     try:
+        index_html_text = raw_files["index.html"].decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise PanelBuildError(f"解析 index.html 失败: {exc}") from exc
+    if "./assets/panel.css" not in index_html_text or "./assets/panel.js" not in index_html_text:
+        raise PanelBuildError("index.html 缺少预期的静态资源引用 (./assets/panel.css / ./assets/panel.js)")
+
+    try:
         panel_config = json.loads(raw_files["panel-config.json"].decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PanelBuildError(f"解析 panel-config.json 失败: {exc}") from exc
     if not isinstance(panel_config, dict) or panel_config.get("schema_version") != 1:
         raise PanelBuildError("panel-config.json 的 schema_version 无效")
+
+    for url_key, expected_url in EXPECTED_PANEL_CONFIG_URLS.items():
+        actual_url = panel_config.get(url_key)
+        if actual_url != expected_url:
+            raise PanelBuildError(
+                f"panel-config.json 的 {url_key} 必须为 {expected_url!r}，收到 {actual_url!r}"
+            )
 
     integrity = panel_config.get("integrity")
     if not isinstance(integrity, dict):

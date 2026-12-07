@@ -3,7 +3,7 @@
 本仓库为 Lumichera 官方插件 Registry 提供两项核心交付物（纯 Python 3.10+ 标准库实现，无旧版 FastAPI 服务、XML 接口、SQLite 数据库、管理员登录或后台密钥依赖）：
 
 1. **独立 CI 验包工具（`verify-release` / `inspect` / `hash`）**：供 GitHub Actions 在无数据库与无旧密钥的环境中独立校验 `release-assets.json` 与对应 Lumichera ZIP 附件，输出机器可读的 JSON 验证报告及脱敏公开摘要，并在通过后提取官方目录合规 PNG 图标。
-2. **静态只读面板与生成器（`build-panel` / `preview-panel`）**：严格校验同一次官方 Registry 发布的签名逻辑目标 `catalog.json` 与 `revocations.json`，原样保留两份目标的字节与 SHA-512 摘要，关联同批次公开验包结果与合规静态 PNG 图标，生成可直接部署至 GitHub Pages 的纯静态站点；日常登记、审批与撤销均跳转至 GitHub 完成。
+2. **静态只读面板与生成器（`build-panel` / `verify-panel` / `preview-panel`）**：严格校验同一次官方 Registry 发布的签名逻辑目标 `catalog.json` 与 `revocations.json`，原样保留两份目标的字节与 SHA-512 摘要，关联同批次公开验包结果与合规静态 PNG 图标，生成可直接部署至 GitHub Pages 的纯静态站点；日常登记、审批与撤销均跳转至 GitHub 完成。
 
 > 安装包内的 `runtime.check_args` 自检与宿主进程隔离由 `lumichera_service` 在安装预检阶段执行，本工具仅执行纯静态安全与契约校验。
 
@@ -95,7 +95,8 @@ python -m app.cli build-panel \
   --published-at 2026-12-03T01:00:00Z \
   --output-dir ./dist
 
-# 本地静态预览（纯标准库静态文件服务，无需数据库或登录）
+# 本地静态校验与预览（纯标准库，无需数据库或登录）
+python -m app.cli verify-panel --dir ./dist --catalog ./targets/catalog.json --revocations ./targets/revocations.json
 python -m app.cli preview-panel --dir ./dist --port 8080
 ```
 
@@ -109,7 +110,7 @@ python -m app.cli preview-panel --dir ./dist --port 8080
 
 ### 4. 联网同步最新官方快照并本地预览（`sync-preview` / VS Code F5）
 
-`sync-preview` 仅供本地开发者预览使用：通过成熟的 TUF 客户端（`python-tuf`）及随项目交付的官方公开信任根（`app/trust/official-root.json`）从官方 Registry 同步最新签名目标 `catalog.json` 与 `revocations.json`，持久化受信任元数据至 `.panel-cache/` 以防御回退攻击，在临时目录完成构建与批次摘要自检后切换本地预览根目录。
+`sync-preview` 仅供本地开发者预览使用：通过成熟的 TUF 客户端（`python-tuf`）及随项目交付的官方公开信任根（`app/trust/official-root.json`）从官方 Registry 同步最新签名目标 `catalog.json` 与 `revocations.json`，将静态产物与对应 TUF 元数据按批次存放在 `.panel-cache/snapshots/` 中并通过 `state.json` 单原子指针切换（快照与构建配置一致时自动复用已验证目录，运行中的预览通过进程租约保护目录不被清理），在临时目录完成构建与 `verify-panel` 批次自检后启动本地预览。
 
 - **安装预览依赖**（CI 验包与 `build-panel` 无需执行此步骤）：
 

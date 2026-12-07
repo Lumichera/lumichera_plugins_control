@@ -22,8 +22,8 @@ from app.config import (
 )
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.manifest import ManifestValidationError, inspect_expand_zip
-from app.panel_builder import PanelBuildError, build_panel
-from app.registry_sync import RegistrySyncError, sync_and_build_snapshot
+from app.panel_builder import PanelBuildError, build_panel, verify_panel_output
+from app.registry_sync import RegistrySyncError, hold_snapshot_lease, sync_and_build_snapshot
 from app.verifier import (
     ReleaseAssetsError,
     ReleaseContext,
@@ -279,17 +279,39 @@ class _NoCacheStaticHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def _serve_panel_dir(directory: Path, host: str, port: int) -> int:
-    handler = functools.partial(_NoCacheStaticHandler, directory=str(directory))
-    server = http.server.ThreadingHTTPServer((host, port), handler)
-    actual_port = server.server_address[1]
-    print(f"静态只读面板本地预览: http://{host}:{actual_port}/", flush=True)
-    print(f"静态根目录: {directory}", flush=True)
+    with hold_snapshot_lease(directory):
+        handler = functools.partial(_NoCacheStaticHandler, directory=str(directory))
+        server = http.server.ThreadingHTTPServer((host, port), handler)
+        actual_port = server.server_address[1]
+        print(f"静态只读面板本地预览: http://{host}:{actual_port}/", flush=True)
+        print(f"静态根目录: {directory}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+    return 0
+
+
+def _cmd_verify_panel(args: argparse.Namespace) -> int:
+    panel_dir = Path(args.dir).resolve()
+    expected_cat: bytes | None = None
+    expected_rev: bytes | None = None
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+        if args.catalog:
+            expected_cat = Path(args.catalog).read_bytes()
+        if args.revocations:
+            expected_rev = Path(args.revocations).read_bytes()
+        summary = verify_panel_output(
+            panel_dir,
+            expected_catalog_bytes=expected_cat,
+            expected_revocations_bytes=expected_rev,
+        )
+    except (OSError, PanelBuildError) as exc:
+        print(_dump_json({"ok": False, "error": str(exc)}))
+        return 1
+    print(_dump_json({"ok": True, **summary}))
     return 0
 
 
@@ -432,7 +454,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_preview.add_argument("--port", type=int, default=8080, help="监听端口（默认 8080；0 为随机端口）")
     p_preview.set_defaults(func=_cmd_preview_panel)
 
-    # 6. sync-preview
+    # 6. verify-panel
+    p_verify_panel = sub.add_parser("verify-panel", help="核对已生成静态面板的完整性、浏览器加载配置与签名目标字节")
+    p_verify_panel.add_argument("--dir", required=True, help="静态面板目录路径")
+    p_verify_panel.add_argument("--catalog", default="", help="可选：用于逐字节比对的签名 catalog.json 路径")
+    p_verify_panel.add_argument("--revocations", default="", help="可选：用于逐字节比对的签名 revocations.json 路径")
+    p_verify_panel.set_defaults(func=_cmd_verify_panel)
+
+    # 7. sync-preview
     p_sync = sub.add_parser("sync-preview", help="通过 TUF 同步官方最新签名快照、构建面板并启动本地预览")
     p_sync.add_argument("--registry-url", default=OFFICIAL_REGISTRY_URL, help="官方 Registry Pages 根地址")
     p_sync.add_argument("--root", default=str(OFFICIAL_TUF_ROOT_PATH), help="官方 TUF 公开信任根路径")
