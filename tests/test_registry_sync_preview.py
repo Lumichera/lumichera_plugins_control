@@ -7,6 +7,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -57,9 +58,15 @@ class _PureEd25519Signer(Signer):
         sig = ed25519.signature_unsafe(payload, self._seed, self._pub)
         return Signature(self._public_key.keyid, sig.hex())
 
+from app import registry_sync
 from app.cli import main
 from app.panel_builder import build_panel, verify_panel_output
-from app.registry_sync import RegistrySyncError, hold_snapshot_lease, sync_and_build_snapshot
+from app.registry_sync import (
+    RegistrySyncError,
+    _active_leased_batches,
+    hold_snapshot_lease,
+    sync_and_build_snapshot,
+)
 
 
 def _make_catalog(revision: int, version: str = "1.0.0", release_id: int = 464333270) -> bytes:
@@ -513,6 +520,191 @@ class RegistrySyncPreviewTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_concurrent_sync_prevents_snapshot_rollback(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            repo.publish(_make_catalog(1, version="1.0.0", release_id=464333270), _make_revocations(1))
+            server, url = _start_static_server(site_dir)
+            try:
+                res1 = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                self.assertEqual(res1.catalog_revision, 1)
+
+                # Publish rev 2 and launch Sync A which pauses immediately before commit lock
+                repo.publish(_make_catalog(2, version="1.0.1", release_id=464333271), _make_revocations(2))
+
+                a_ready_to_commit = threading.Event()
+                allow_a_commit = threading.Event()
+                thread_a_holder: dict[str, object] = {}
+                real_commit_lock = registry_sync._cache_commit_lock
+
+                def _gated_commit_lock(target_cache: Path):
+                    if threading.get_ident() == thread_a_holder.get("tid"):
+                        a_ready_to_commit.set()
+                        if not allow_a_commit.wait(timeout=15):
+                            raise AssertionError("Sync A timed out waiting to resume commit")
+                    return real_commit_lock(target_cache)
+
+                def _run_sync_a() -> None:
+                    thread_a_holder["tid"] = threading.get_ident()
+                    thread_a_holder["result"] = sync_and_build_snapshot(
+                        registry_url=url,
+                        root_path=root_path,
+                        cache_dir=cache_dir,
+                    )
+
+                with mock.patch("app.registry_sync._cache_commit_lock", side_effect=_gated_commit_lock):
+                    thread_a = threading.Thread(target=_run_sync_a, daemon=True)
+                    thread_a.start()
+                    self.assertTrue(a_ready_to_commit.wait(timeout=15))
+
+                    # While Sync A (rev 2) is paused before commit, publish and commit rev 3 in Sync B
+                    repo.publish(_make_catalog(3, version="1.0.2", release_id=464333272), _make_revocations(3))
+                    res_b = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                    self.assertFalse(res_b.used_fallback)
+                    self.assertEqual(res_b.catalog_revision, 3)
+                    self.assertEqual(res_b.targets_version, 3)
+
+                    allow_a_commit.set()
+                    thread_a.join(timeout=15)
+                    self.assertFalse(thread_a.is_alive())
+
+                res_a = thread_a_holder["result"]
+                assert isinstance(res_a, registry_sync.SyncResult)
+                # Sync A must NOT report rev 2 as enabled and must leave active snapshot on rev 3
+                self.assertTrue(res_a.used_fallback)
+                self.assertEqual(res_a.catalog_revision, 3)
+                self.assertEqual(res_a.targets_version, 3)
+                self.assertEqual(res_a.site_dir, res_b.site_dir)
+
+                state_final = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertEqual(state_final["catalog"]["revision"], 3)
+                self.assertEqual(state_final["targets_version"], 3)
+                meta_targets = json.loads(
+                    (cache_dir / "snapshots" / state_final["active_metadata_dir"] / "targets.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(meta_targets["signed"]["version"], 3)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_legacy_v1_cache_preview_protected_by_lease_until_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            cat1 = _make_catalog(1, version="1.0.0", release_id=464333270)
+            rev1 = _make_revocations(1)
+            repo.publish(cat1, rev1)
+
+            # Reserve a known free localhost port for consistent registry_url
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            url = f"http://127.0.0.1:{port}"
+
+            # Construct schema_version: 1 cache layout on disk
+            legacy_name = "legacy-snap-1"
+            legacy_site = cache_dir / "snapshots" / legacy_name
+            legacy_meta = cache_dir / "tuf-metadata"
+            legacy_meta.mkdir(parents=True, exist_ok=True)
+            for fname in ("root.json", "targets.json", "snapshot.json", "timestamp.json"):
+                (legacy_meta / fname).write_bytes((repo.meta_dir / fname).read_bytes())
+
+            (base / "cat1.json").write_bytes(cat1)
+            (base / "rev1.json").write_bytes(rev1)
+            build_panel(
+                catalog_path=base / "cat1.json",
+                revocations_path=base / "rev1.json",
+                output_dir=legacy_site,
+            )
+
+            v1_state = {
+                "schema_version": 1,
+                "registry_url": url,
+                "root_sha256": hashlib.sha256(repo.root_bytes).hexdigest(),
+                "snapshot_id": legacy_name,
+                "active_snapshot_dir": legacy_name,
+                "root_version": 1,
+                "targets_version": 1,
+                "snapshot_version": 1,
+                "timestamp_version": 1,
+                "synced_at": "2026-12-07T00:00:00Z",
+                "catalog": {
+                    "revision": 1,
+                    "sha256": hashlib.sha256(cat1).hexdigest(),
+                    "sha512": hashlib.sha512(cat1).hexdigest(),
+                    "size": len(cat1),
+                },
+                "revocations": {
+                    "revision": 1,
+                    "sha256": hashlib.sha256(rev1).hexdigest(),
+                    "sha512": hashlib.sha512(rev1).hexdigest(),
+                    "size": len(rev1),
+                },
+            }
+            (cache_dir / "state.json").write_text(json.dumps(v1_state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Offline fallback resolves to legacy v1 snapshot directory
+            res_legacy = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+            self.assertTrue(res_legacy.used_fallback)
+            self.assertEqual(res_legacy.site_dir, legacy_site)
+
+            server = None
+            try:
+                with hold_snapshot_lease(res_legacy.site_dir):
+                    self.assertIn(legacy_name, _active_leased_batches(cache_dir))
+                    preview_srv, preview_url = _start_static_server(res_legacy.site_dir)
+                    try:
+                        with urllib.request.urlopen(f"{preview_url}/index.html", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+
+                        # Bring TUF server online at same URL and sync 4 newer snapshots (> keep_recent=2)
+                        handler = functools.partial(_SilentHandler, directory=str(site_dir))
+                        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+                        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+                        for rev_num in (2, 3, 4, 5):
+                            repo.publish(
+                                _make_catalog(rev_num, version=f"1.0.{rev_num - 1}", release_id=464333270 + rev_num),
+                                _make_revocations(rev_num),
+                            )
+                            res_n = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                            self.assertFalse(res_n.used_fallback)
+
+                        # Running legacy preview STILL exists and returns HTTP 200
+                        self.assertTrue(legacy_site.is_dir())
+                        with urllib.request.urlopen(f"{preview_url}/index.html", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                        with urllib.request.urlopen(f"{preview_url}/data/catalog.json", timeout=5) as resp:
+                            self.assertEqual(json.loads(resp.read().decode("utf-8"))["revision"], 1)
+                    finally:
+                        preview_srv.shutdown()
+                        preview_srv.server_close()
+
+                # Once preview/lease closes, next sync prunes unleased legacy snapshot directory
+                repo.publish(_make_catalog(6, version="1.0.5", release_id=464333276), _make_revocations(6))
+                res6 = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                self.assertEqual(res6.catalog_revision, 6)
+                self.assertFalse(legacy_site.exists())
+            finally:
+                if server is not None:
+                    server.shutdown()
+                    server.server_close()
 
     def test_offline_cli_commands_do_not_require_tuf_dependency(self):
         real_import = builtins.__import__

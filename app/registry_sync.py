@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -330,16 +331,93 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+_CACHE_LOCKS_GUARD = threading.Lock()
+_CACHE_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_cache_thread_lock(cache_dir: Path) -> threading.Lock:
+    key = cache_dir.resolve()
+    with _CACHE_LOCKS_GUARD:
+        lock = _CACHE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CACHE_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _cache_commit_lock(cache_dir: Path, *, timeout_seconds: float = 30.0) -> Iterator[None]:
+    """缓存级跨进程与线程提交锁：串行化读取最新状态、单调复核、原子提交与清理。"""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / ".commit.lock"
+    thread_lock = _get_cache_thread_lock(cache_dir)
+    if not thread_lock.acquire(timeout=timeout_seconds):
+        raise RuntimeError(f"等待缓存提交线程锁超时: {cache_dir}")
+    handle = None
+    locked = False
+    try:
+        handle = lock_path.open("a+b")
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        fd = handle.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"等待缓存提交文件锁超时: {lock_path}")
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        try:
+            if locked and handle is not None:
+                fd = handle.fileno()
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            if handle is not None:
+                handle.close()
+            thread_lock.release()
+
+
 @contextlib.contextmanager
 def hold_snapshot_lease(site_dir: Path) -> Iterator[None]:
-    """为正在运行的本地预览进程持有对应快照批次的租约，防止同步清理删除服务目录。"""
+    """为正在运行的本地预览进程持有对应快照批次的租约，防止同步清理删除服务目录。
+
+    同时兼容新版 ``snapshots/<batch>/site`` 与旧版 ``snapshots/<snapshot>`` 缓存布局。
+    """
     resolved = site_dir.resolve()
-    if resolved.name != "site" or resolved.parent.parent.name != "snapshots":
+    if resolved.name == "site" and resolved.parent.parent.name == "snapshots":
+        batch_name = resolved.parent.name
+        cache_dir = resolved.parent.parent.parent
+    elif resolved.parent.name == "snapshots":
+        batch_name = resolved.name
+        cache_dir = resolved.parent.parent
+    else:
         yield
         return
 
-    batch_name = resolved.parent.name
-    cache_dir = resolved.parent.parent.parent
     leases_dir = cache_dir / "leases"
     leases_dir.mkdir(parents=True, exist_ok=True)
     lease_path = leases_dir / f"{batch_name}.{os.getpid()}.{secrets.token_hex(4)}.lease"
@@ -634,7 +712,7 @@ def sync_and_build_snapshot(
             "icons": icons_fingerprint,
         }
 
-        reused = _can_reuse_previous_site(
+        pre_reused = _can_reuse_previous_site(
             cache_dir,
             prev_state,
             cat_bytes=cat_bytes,
@@ -643,52 +721,13 @@ def sync_and_build_snapshot(
             rev_rev=rev_stats["revision"],
             build_config=build_config,
         )
-
-        if reused is not None and prev_state is not None:
-            prev_site_dir, prev_meta_dir_reused, prev_site_rel, verified = reused
-            roles_unchanged = all(
-                prev_state.get(f"{role}_version") == role_versions[role]
-                for role in ("root", "targets", "snapshot", "timestamp")
-            )
-            if roles_unchanged and _meta_matches_state(prev_meta_dir_reused, prev_state):
-                keep_batches = _resolve_state_paths(cache_dir, prev_state)[2]  # type: ignore[index]
-                _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
-                return SyncResult(
-                    site_dir=prev_site_dir,
-                    used_fallback=False,
-                    snapshot_id=str(prev_state["snapshot_id"]),
-                    catalog_revision=verified["catalog_revision"],
-                    revocations_revision=verified["revocations_revision"],
-                    catalog_sha256=verified["catalog_sha256"],
-                    catalog_sha512=verified["catalog_sha512"],
-                    revocations_sha256=verified["revocations_sha256"],
-                    revocations_sha512=verified["revocations_sha512"],
-                    targets_version=role_versions["targets"],
-                    snapshot_version=role_versions["snapshot"],
-                    timestamp_version=role_versions["timestamp"],
-                    root_version=role_versions["root"],
-                    synced_at=str(prev_state.get("synced_at") or ""),
-                )
-
-            snapshot_id = str(prev_state["snapshot_id"])
-            synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            meta_batch_name = f"meta-{snapshot_id}-{utc_stamp}-{time.time_ns()}-{secrets.token_hex(3)}"
-            created_batch_dir = snapshots_dir / meta_batch_name
-            created_batch_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(staged_meta), str(created_batch_dir / "tuf-metadata"))
-
-            active_site_dir = prev_site_dir
-            active_site_rel = prev_site_rel
-            active_meta_rel = f"{meta_batch_name}/tuf-metadata"
-            keep_batches = {Path(prev_site_rel).parts[0], meta_batch_name}
-        else:
-            synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        staged_synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        staged_verified: dict[str, Any] | None = None
+        if pre_reused is None:
             cat_file = staged_targets / "catalog.json"
             rev_file = staged_targets / "revocations.json"
             cat_file.write_bytes(cat_bytes)
             rev_file.write_bytes(rev_bytes)
-
             build_panel(
                 catalog_path=cat_file,
                 revocations_path=rev_file,
@@ -696,80 +735,163 @@ def sync_and_build_snapshot(
                 icons_dir=staged_icons if icons_fingerprint else None,
                 registry_repo=registry_repo,
                 site_title=site_title,
-                published_at=synced_at,
+                published_at=staged_synced_at,
             )
-            verified = verify_panel_output(
+            staged_verified = verify_panel_output(
                 staged_site,
                 expected_catalog_bytes=cat_bytes,
                 expected_revocations_bytes=rev_bytes,
             )
 
-            cat_sha256 = verified["catalog_sha256"]
-            rev_sha256 = verified["revocations_sha256"]
-            snapshot_id = f"cat-{cat_sha256[:12]}-rev-{rev_sha256[:12]}"
-            utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            batch_name = f"{snapshot_id}-{utc_stamp}-{time.time_ns()}-{secrets.token_hex(3)}"
-            created_batch_dir = snapshots_dir / batch_name
-            created_batch_dir.mkdir(parents=True, exist_ok=True)
+        with _cache_commit_lock(cache_dir):
+            latest_state = _load_matching_state(cache_dir, registry_url=norm_url, root_sha256=root_sha256)
+            _check_monotonicity(
+                latest_state,
+                role_versions=role_versions,
+                cat_rev=cat_stats["revision"],
+                cat_bytes=cat_bytes,
+                rev_rev=rev_stats["revision"],
+                rev_bytes=rev_bytes,
+            )
 
-            shutil.move(str(staged_site), str(created_batch_dir / "site"))
-            shutil.move(str(staged_meta), str(created_batch_dir / "tuf-metadata"))
+            reused = _can_reuse_previous_site(
+                cache_dir,
+                latest_state,
+                cat_bytes=cat_bytes,
+                cat_rev=cat_stats["revision"],
+                rev_bytes=rev_bytes,
+                rev_rev=rev_stats["revision"],
+                build_config=build_config,
+            )
 
-            active_site_dir = created_batch_dir / "site"
-            active_site_rel = f"{batch_name}/site"
-            active_meta_rel = f"{batch_name}/tuf-metadata"
-            keep_batches = {batch_name}
+            if reused is not None and latest_state is not None:
+                prev_site_dir, prev_meta_dir_reused, prev_site_rel, verified = reused
+                roles_unchanged = all(
+                    latest_state.get(f"{role}_version") == role_versions[role]
+                    for role in ("root", "targets", "snapshot", "timestamp")
+                )
+                if roles_unchanged and _meta_matches_state(prev_meta_dir_reused, latest_state):
+                    keep_batches = _resolve_state_paths(cache_dir, latest_state)[2]  # type: ignore[index]
+                    _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
+                    return SyncResult(
+                        site_dir=prev_site_dir,
+                        used_fallback=False,
+                        snapshot_id=str(latest_state["snapshot_id"]),
+                        catalog_revision=verified["catalog_revision"],
+                        revocations_revision=verified["revocations_revision"],
+                        catalog_sha256=verified["catalog_sha256"],
+                        catalog_sha512=verified["catalog_sha512"],
+                        revocations_sha256=verified["revocations_sha256"],
+                        revocations_sha512=verified["revocations_sha512"],
+                        targets_version=role_versions["targets"],
+                        snapshot_version=role_versions["snapshot"],
+                        timestamp_version=role_versions["timestamp"],
+                        root_version=role_versions["root"],
+                        synced_at=str(latest_state.get("synced_at") or ""),
+                    )
 
-        state_payload = {
-            "schema_version": 2,
-            "registry_url": norm_url,
-            "root_sha256": root_sha256,
-            "snapshot_id": snapshot_id,
-            "active_site_dir": active_site_rel,
-            "active_metadata_dir": active_meta_rel,
-            "build_config": build_config,
-            "root_version": role_versions["root"],
-            "targets_version": role_versions["targets"],
-            "snapshot_version": role_versions["snapshot"],
-            "timestamp_version": role_versions["timestamp"],
-            "synced_at": synced_at,
-            "catalog": {
-                "revision": verified["catalog_revision"],
-                "sha256": verified["catalog_sha256"],
-                "sha512": verified["catalog_sha512"],
-                "size": verified["catalog_size"],
-            },
-            "revocations": {
-                "revision": verified["revocations_revision"],
-                "sha256": verified["revocations_sha256"],
-                "sha512": verified["revocations_sha512"],
-                "size": verified["revocations_size"],
-            },
-        }
-        tmp_state = cache_dir / f"state.json.tmp-{secrets.token_hex(4)}"
-        tmp_state.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_state, cache_dir / "state.json")
-        tmp_state = None
-        created_batch_dir = None
+                snapshot_id = str(latest_state["snapshot_id"])
+                synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                meta_batch_name = f"meta-{snapshot_id}-{utc_stamp}-{time.time_ns()}-{secrets.token_hex(3)}"
+                created_batch_dir = snapshots_dir / meta_batch_name
+                created_batch_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(staged_meta), str(created_batch_dir / "tuf-metadata"))
 
-        _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
+                active_site_dir = prev_site_dir
+                active_site_rel = prev_site_rel
+                active_meta_rel = f"{meta_batch_name}/tuf-metadata"
+                keep_batches = {Path(prev_site_rel).parts[0], meta_batch_name}
+            else:
+                if staged_verified is None:
+                    staged_synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    cat_file = staged_targets / "catalog.json"
+                    rev_file = staged_targets / "revocations.json"
+                    cat_file.write_bytes(cat_bytes)
+                    rev_file.write_bytes(rev_bytes)
+                    build_panel(
+                        catalog_path=cat_file,
+                        revocations_path=rev_file,
+                        output_dir=staged_site,
+                        icons_dir=staged_icons if icons_fingerprint else None,
+                        registry_repo=registry_repo,
+                        site_title=site_title,
+                        published_at=staged_synced_at,
+                    )
+                    staged_verified = verify_panel_output(
+                        staged_site,
+                        expected_catalog_bytes=cat_bytes,
+                        expected_revocations_bytes=rev_bytes,
+                    )
 
-        return SyncResult(
-            site_dir=active_site_dir,
-            used_fallback=False,
-            snapshot_id=snapshot_id,
-            catalog_revision=verified["catalog_revision"],
-            revocations_revision=verified["revocations_revision"],
-            catalog_sha256=verified["catalog_sha256"],
-            catalog_sha512=verified["catalog_sha512"],
-            revocations_sha256=verified["revocations_sha256"],
-            revocations_sha512=verified["revocations_sha512"],
-            targets_version=role_versions["targets"],
-            snapshot_version=role_versions["snapshot"],
-            timestamp_version=role_versions["timestamp"],
-            root_version=role_versions["root"],
-            synced_at=synced_at,
-        )
+                synced_at = staged_synced_at
+                verified = staged_verified
+                cat_sha256 = verified["catalog_sha256"]
+                rev_sha256 = verified["revocations_sha256"]
+                snapshot_id = f"cat-{cat_sha256[:12]}-rev-{rev_sha256[:12]}"
+                utc_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                batch_name = f"{snapshot_id}-{utc_stamp}-{time.time_ns()}-{secrets.token_hex(3)}"
+                created_batch_dir = snapshots_dir / batch_name
+                created_batch_dir.mkdir(parents=True, exist_ok=True)
+
+                shutil.move(str(staged_site), str(created_batch_dir / "site"))
+                shutil.move(str(staged_meta), str(created_batch_dir / "tuf-metadata"))
+
+                active_site_dir = created_batch_dir / "site"
+                active_site_rel = f"{batch_name}/site"
+                active_meta_rel = f"{batch_name}/tuf-metadata"
+                keep_batches = {batch_name}
+
+            state_payload = {
+                "schema_version": 2,
+                "registry_url": norm_url,
+                "root_sha256": root_sha256,
+                "snapshot_id": snapshot_id,
+                "active_site_dir": active_site_rel,
+                "active_metadata_dir": active_meta_rel,
+                "build_config": build_config,
+                "root_version": role_versions["root"],
+                "targets_version": role_versions["targets"],
+                "snapshot_version": role_versions["snapshot"],
+                "timestamp_version": role_versions["timestamp"],
+                "synced_at": synced_at,
+                "catalog": {
+                    "revision": verified["catalog_revision"],
+                    "sha256": verified["catalog_sha256"],
+                    "sha512": verified["catalog_sha512"],
+                    "size": verified["catalog_size"],
+                },
+                "revocations": {
+                    "revision": verified["revocations_revision"],
+                    "sha256": verified["revocations_sha256"],
+                    "sha512": verified["revocations_sha512"],
+                    "size": verified["revocations_size"],
+                },
+            }
+            tmp_state = cache_dir / f"state.json.tmp-{secrets.token_hex(4)}"
+            tmp_state.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_state, cache_dir / "state.json")
+            tmp_state = None
+            created_batch_dir = None
+
+            _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
+
+            return SyncResult(
+                site_dir=active_site_dir,
+                used_fallback=False,
+                snapshot_id=snapshot_id,
+                catalog_revision=verified["catalog_revision"],
+                revocations_revision=verified["revocations_revision"],
+                catalog_sha256=verified["catalog_sha256"],
+                catalog_sha512=verified["catalog_sha512"],
+                revocations_sha256=verified["revocations_sha256"],
+                revocations_sha512=verified["revocations_sha512"],
+                targets_version=role_versions["targets"],
+                snapshot_version=role_versions["snapshot"],
+                timestamp_version=role_versions["timestamp"],
+                root_version=role_versions["root"],
+                synced_at=synced_at,
+            )
     except Exception as exc:
         if tmp_state is not None:
             try:
