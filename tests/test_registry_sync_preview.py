@@ -7,9 +7,14 @@ import http.server
 import io
 import json
 import os
+import re
+import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
@@ -66,6 +71,7 @@ from app.registry_sync import (
     _active_leased_batches,
     hold_snapshot_lease,
     sync_and_build_snapshot,
+    synced_preview_snapshot,
 )
 
 
@@ -705,6 +711,225 @@ class RegistrySyncPreviewTest(unittest.TestCase):
                 if server is not None:
                     server.shutdown()
                     server.server_close()
+
+    def test_two_process_sync_preview_startup_handoff_protects_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+            ready_file = base / "child_ready.flag"
+            resume_file = base / "child_resume.flag"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            repo.publish(_make_catalog(1, version="1.0.0", release_id=464333270), _make_revocations(1))
+            server, url = _start_static_server(site_dir)
+            child_proc = None
+            try:
+                harness = (
+                    "import sys, time\n"
+                    "from pathlib import Path\n"
+                    "import app.cli as cli\n"
+                    "ready = Path(sys.argv[1])\n"
+                    "resume = Path(sys.argv[2])\n"
+                    "orig_serve = cli._serve_panel_dir\n"
+                    "def _paused_serve(*args, **kwargs):\n"
+                    "    ready.write_text('1', encoding='utf-8')\n"
+                    "    deadline = time.monotonic() + 30\n"
+                    "    while not resume.exists():\n"
+                    "        if time.monotonic() > deadline:\n"
+                    "            raise TimeoutError('resume timeout')\n"
+                    "        time.sleep(0.05)\n"
+                    "    return orig_serve(*args, **kwargs)\n"
+                    "cli._serve_panel_dir = _paused_serve\n"
+                    "raise SystemExit(cli.main(sys.argv[3:]))\n"
+                )
+                repo_root = Path(__file__).resolve().parent.parent
+                child_env = dict(os.environ)
+                child_env["PYTHONIOENCODING"] = "utf-8"
+                child_env["PYTHONPATH"] = str(repo_root)
+                child_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-u",
+                        "-c",
+                        harness,
+                        str(ready_file),
+                        str(resume_file),
+                        "sync-preview",
+                        "--registry-url",
+                        url,
+                        "--root",
+                        str(root_path),
+                        "--cache-dir",
+                        str(cache_dir),
+                        "--port",
+                        "0",
+                    ],
+                    cwd=str(repo_root),
+                    env=child_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+
+                deadline = time.monotonic() + 20.0
+                while not ready_file.exists():
+                    if child_proc.poll() is not None:
+                        out, err = child_proc.communicate(timeout=5)
+                        self.fail(f"Child exited early ({child_proc.returncode}): stdout={out!r} stderr={err!r}")
+                    if time.monotonic() > deadline:
+                        self.fail("Timed out waiting for child startup handoff pause")
+                    time.sleep(0.05)
+
+                # While child is paused right before _serve_panel_dir, sync 4 newer revisions in separate process/calls
+                rev1_state = json.loads((cache_dir / "state.json").read_text(encoding="utf-8"))
+                rev1_site_dir = cache_dir / "snapshots" / rev1_state["active_site_dir"]
+                self.assertTrue(rev1_site_dir.is_dir())
+
+                for rev_num in (2, 3, 4, 5):
+                    repo.publish(
+                        _make_catalog(rev_num, version=f"1.0.{rev_num - 1}", release_id=464333270 + rev_num),
+                        _make_revocations(rev_num),
+                    )
+                    res_n = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                    self.assertFalse(res_n.used_fallback)
+                    self.assertEqual(res_n.catalog_revision, rev_num)
+
+                # Rev 1 site dir MUST still exist because child atomically acquired lease before pausing
+                self.assertTrue((rev1_site_dir / "index.html").is_file())
+
+                # Resume child preview server
+                resume_file.write_text("go", encoding="utf-8")
+                preview_url = ""
+                assert child_proc.stdout is not None
+                read_deadline = time.monotonic() + 15.0
+                captured_lines: list[str] = []
+                while time.monotonic() < read_deadline:
+                    line = child_proc.stdout.readline()
+                    if not line:
+                        if child_proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                        continue
+                    captured_lines.append(line)
+                    match = re.search(r"静态只读面板本地预览:\s*(http://\S+)", line)
+                    if match:
+                        preview_url = match.group(1)
+                        break
+
+                if not preview_url:
+                    stderr_rest = child_proc.stderr.read() if child_proc.stderr else ""
+                    self.fail(f"Child did not print preview URL: stdout={captured_lines!r} stderr={stderr_rest!r}")
+
+                with urllib.request.urlopen(f"{preview_url}index.html", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                with urllib.request.urlopen(f"{preview_url}data/catalog.json", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8"))["revision"], 1)
+
+                child_proc.terminate()
+                child_proc.wait(timeout=10)
+                if child_proc.stdout:
+                    child_proc.stdout.close()
+                if child_proc.stderr:
+                    child_proc.stderr.close()
+                child_proc = None
+
+                # After child exits, syncing rev 6 prunes the unleased rev 1 snapshot
+                repo.publish(_make_catalog(6, version="1.0.5", release_id=464333276), _make_revocations(6))
+                res6 = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                self.assertEqual(res6.catalog_revision, 6)
+                self.assertFalse(rev1_site_dir.parent.exists())
+            finally:
+                if child_proc is not None:
+                    if child_proc.poll() is None:
+                        child_proc.kill()
+                        child_proc.wait(timeout=5)
+                    if child_proc.stdout:
+                        child_proc.stdout.close()
+                    if child_proc.stderr:
+                        child_proc.stderr.close()
+                server.shutdown()
+                server.server_close()
+
+    def test_offline_fallback_synced_preview_snapshot_holds_lease_atomically(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+            repo.publish(_make_catalog(1, version="1.0.0", release_id=464333270), _make_revocations(1))
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            url = f"http://127.0.0.1:{port}"
+
+            handler = functools.partial(_SilentHandler, directory=str(site_dir))
+            srv1 = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+            threading.Thread(target=srv1.serve_forever, daemon=True).start()
+            try:
+                res1 = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                self.assertFalse(res1.used_fallback)
+                batch1_name = res1.site_dir.parent.name
+            finally:
+                srv1.shutdown()
+                srv1.server_close()
+
+            # Offline fallback via synced_preview_snapshot must already hold lease inside cache lock
+            srv2 = None
+            try:
+                with synced_preview_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir) as res_fb:
+                    self.assertTrue(res_fb.used_fallback)
+                    self.assertEqual(res_fb.site_dir, res1.site_dir)
+                    self.assertIn(batch1_name, _active_leased_batches(cache_dir))
+
+                    srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+                    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+                    for rev_num in (2, 3, 4, 5):
+                        repo.publish(
+                            _make_catalog(rev_num, version=f"1.0.{rev_num - 1}", release_id=464333270 + rev_num),
+                            _make_revocations(rev_num),
+                        )
+                        sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+
+                    self.assertTrue((res_fb.site_dir / "index.html").is_file())
+
+                repo.publish(_make_catalog(6, version="1.0.5", release_id=464333276), _make_revocations(6))
+                sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=cache_dir)
+                self.assertFalse(res1.site_dir.parent.exists())
+            finally:
+                if srv2 is not None:
+                    srv2.shutdown()
+                    srv2.server_close()
+
+    def test_preview_refuses_to_start_when_snapshot_directory_missing(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            cache_dir = base / "cache"
+            missing_site = cache_dir / "snapshots" / "deleted-batch" / "site"
+
+            with self.assertRaises(FileNotFoundError):
+                with hold_snapshot_lease(missing_site):
+                    pass
+            self.assertEqual(_active_leased_batches(cache_dir), set())
+
+            # Also fails cleanly via CLI preview-panel without printing ready URL
+            missing_site.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(missing_site)
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = main(["preview-panel", "--dir", str(missing_site), "--port", "0"])
+            self.assertEqual(rc, 1)
+            self.assertNotIn("静态只读面板本地预览:", out_buf.getvalue())
 
     def test_offline_cli_commands_do_not_require_tuf_dependency(self):
         real_import = builtins.__import__

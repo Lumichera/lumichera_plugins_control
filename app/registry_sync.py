@@ -401,23 +401,48 @@ def _cache_commit_lock(cache_dir: Path, *, timeout_seconds: float = 30.0) -> Ite
             thread_lock.release()
 
 
-@contextlib.contextmanager
-def hold_snapshot_lease(site_dir: Path) -> Iterator[None]:
-    """为正在运行的本地预览进程持有对应快照批次的租约，防止同步清理删除服务目录。
-
-    同时兼容新版 ``snapshots/<batch>/site`` 与旧版 ``snapshots/<snapshot>`` 缓存布局。
-    """
+def _parse_snapshot_lease_target(site_dir: Path) -> tuple[Path, str] | None:
     resolved = site_dir.resolve()
     if resolved.name == "site" and resolved.parent.parent.name == "snapshots":
-        batch_name = resolved.parent.name
-        cache_dir = resolved.parent.parent.parent
-    elif resolved.parent.name == "snapshots":
-        batch_name = resolved.name
-        cache_dir = resolved.parent.parent
-    else:
-        yield
-        return
+        return resolved.parent.parent.parent, resolved.parent.name
+    if resolved.parent.name == "snapshots":
+        return resolved.parent.parent, resolved.name
+    return None
 
+
+def _ensure_preview_site_ready(site_dir: Path) -> None:
+    if site_dir.is_symlink() or not site_dir.is_dir():
+        raise FileNotFoundError(f"静态面板目录不存在: {site_dir}")
+    index_path = site_dir / "index.html"
+    if index_path.is_symlink() or not index_path.is_file():
+        raise FileNotFoundError(f"静态面板缺少首页文件 index.html: {site_dir}")
+
+
+class _SnapshotLease:
+    """持有一个已登记的快照租约文件句柄，支持幂等释放。"""
+
+    def __init__(self, lease_path: Path, handle: Any) -> None:
+        self._lease_path = lease_path
+        self._handle = handle
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            if self._handle is not None:
+                self._handle.close()
+        finally:
+            self._handle = None
+            try:
+                self._lease_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _open_lease_unlocked(cache_dir: Path, batch_name: str) -> _SnapshotLease:
+    """在已持有 _cache_commit_lock(cache_dir) 的前提下创建快照租约。"""
     leases_dir = cache_dir / "leases"
     leases_dir.mkdir(parents=True, exist_ok=True)
     lease_path = leases_dir / f"{batch_name}.{os.getpid()}.{secrets.token_hex(4)}.lease"
@@ -425,15 +450,34 @@ def hold_snapshot_lease(site_dir: Path) -> Iterator[None]:
     try:
         handle.write(json.dumps({"pid": os.getpid(), "batch": batch_name}, ensure_ascii=False))
         handle.flush()
+    except Exception:
+        handle.close()
+        lease_path.unlink(missing_ok=True)
+        raise
+    return _SnapshotLease(lease_path, handle)
+
+
+@contextlib.contextmanager
+def hold_snapshot_lease(site_dir: Path) -> Iterator[None]:
+    """在缓存提交锁内校验目录可用并持有对应快照批次的租约，防止同步清理删除服务目录。
+
+    同时兼容新版 ``snapshots/<batch>/site`` 与旧版 ``snapshots/<snapshot>`` 缓存布局。
+    """
+    resolved = site_dir.resolve()
+    parsed = _parse_snapshot_lease_target(resolved)
+    if parsed is None:
+        _ensure_preview_site_ready(resolved)
+        yield
+        return
+
+    cache_dir, batch_name = parsed
+    with _cache_commit_lock(cache_dir):
+        _ensure_preview_site_ready(resolved)
+        lease = _open_lease_unlocked(cache_dir, batch_name)
+    try:
         yield
     finally:
-        try:
-            handle.close()
-        finally:
-            try:
-                lease_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        lease.release()
 
 
 def _active_leased_batches(cache_dir: Path) -> set[str]:
@@ -616,14 +660,15 @@ def _can_reuse_previous_site(
     return prev_site_dir, prev_meta_dir, site_rel, verified
 
 
-def sync_and_build_snapshot(
+def _sync_and_build_snapshot_impl(
     *,
     registry_url: str,
     root_path: Path,
     cache_dir: Path,
     registry_repo: str = "",
     site_title: str = "Lumichera 插件目录",
-) -> SyncResult:
+    acquire_lease: bool = False,
+) -> tuple[SyncResult, _SnapshotLease | None]:
     """从官方 Registry 同步 TUF 签名快照并构建本地静态面板，失败时回退至已验证缓存。"""
     norm_url = _normalize_registry_url(registry_url)
     root_bytes, root_sha256 = _read_root_bytes(root_path)
@@ -641,6 +686,7 @@ def sync_and_build_snapshot(
 
     created_batch_dir: Path | None = None
     tmp_state: Path | None = None
+    acquired_lease: _SnapshotLease | None = None
 
     try:
         try:
@@ -772,22 +818,29 @@ def sync_and_build_snapshot(
                 )
                 if roles_unchanged and _meta_matches_state(prev_meta_dir_reused, latest_state):
                     keep_batches = _resolve_state_paths(cache_dir, latest_state)[2]  # type: ignore[index]
+                    _ensure_preview_site_ready(prev_site_dir)
+                    if acquire_lease:
+                        site_batch = Path(prev_site_rel).parts[0]
+                        acquired_lease = _open_lease_unlocked(cache_dir, site_batch)
                     _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
-                    return SyncResult(
-                        site_dir=prev_site_dir,
-                        used_fallback=False,
-                        snapshot_id=str(latest_state["snapshot_id"]),
-                        catalog_revision=verified["catalog_revision"],
-                        revocations_revision=verified["revocations_revision"],
-                        catalog_sha256=verified["catalog_sha256"],
-                        catalog_sha512=verified["catalog_sha512"],
-                        revocations_sha256=verified["revocations_sha256"],
-                        revocations_sha512=verified["revocations_sha512"],
-                        targets_version=role_versions["targets"],
-                        snapshot_version=role_versions["snapshot"],
-                        timestamp_version=role_versions["timestamp"],
-                        root_version=role_versions["root"],
-                        synced_at=str(latest_state.get("synced_at") or ""),
+                    return (
+                        SyncResult(
+                            site_dir=prev_site_dir,
+                            used_fallback=False,
+                            snapshot_id=str(latest_state["snapshot_id"]),
+                            catalog_revision=verified["catalog_revision"],
+                            revocations_revision=verified["revocations_revision"],
+                            catalog_sha256=verified["catalog_sha256"],
+                            catalog_sha512=verified["catalog_sha512"],
+                            revocations_sha256=verified["revocations_sha256"],
+                            revocations_sha512=verified["revocations_sha512"],
+                            targets_version=role_versions["targets"],
+                            snapshot_version=role_versions["snapshot"],
+                            timestamp_version=role_versions["timestamp"],
+                            root_version=role_versions["root"],
+                            synced_at=str(latest_state.get("synced_at") or ""),
+                        ),
+                        acquired_lease,
                     )
 
                 snapshot_id = str(latest_state["snapshot_id"])
@@ -874,25 +927,35 @@ def sync_and_build_snapshot(
             tmp_state = None
             created_batch_dir = None
 
+            _ensure_preview_site_ready(active_site_dir)
+            if acquire_lease:
+                site_batch = Path(active_site_rel).parts[0]
+                acquired_lease = _open_lease_unlocked(cache_dir, site_batch)
             _prune_old_snapshots(cache_dir, keep_batches=keep_batches)
 
-            return SyncResult(
-                site_dir=active_site_dir,
-                used_fallback=False,
-                snapshot_id=snapshot_id,
-                catalog_revision=verified["catalog_revision"],
-                revocations_revision=verified["revocations_revision"],
-                catalog_sha256=verified["catalog_sha256"],
-                catalog_sha512=verified["catalog_sha512"],
-                revocations_sha256=verified["revocations_sha256"],
-                revocations_sha512=verified["revocations_sha512"],
-                targets_version=role_versions["targets"],
-                snapshot_version=role_versions["snapshot"],
-                timestamp_version=role_versions["timestamp"],
-                root_version=role_versions["root"],
-                synced_at=synced_at,
+            return (
+                SyncResult(
+                    site_dir=active_site_dir,
+                    used_fallback=False,
+                    snapshot_id=snapshot_id,
+                    catalog_revision=verified["catalog_revision"],
+                    revocations_revision=verified["revocations_revision"],
+                    catalog_sha256=verified["catalog_sha256"],
+                    catalog_sha512=verified["catalog_sha512"],
+                    revocations_sha256=verified["revocations_sha256"],
+                    revocations_sha512=verified["revocations_sha512"],
+                    targets_version=role_versions["targets"],
+                    snapshot_version=role_versions["snapshot"],
+                    timestamp_version=role_versions["timestamp"],
+                    root_version=role_versions["root"],
+                    synced_at=synced_at,
+                ),
+                acquired_lease,
             )
     except Exception as exc:
+        if acquired_lease is not None:
+            acquired_lease.release()
+            acquired_lease = None
         if tmp_state is not None:
             try:
                 tmp_state.unlink(missing_ok=True)
@@ -901,16 +964,107 @@ def sync_and_build_snapshot(
         if created_batch_dir is not None and created_batch_dir.exists():
             shutil.rmtree(created_batch_dir, ignore_errors=True)
         reason = str(exc).strip() or f"{type(exc).__name__} (连接或下载异常)"
-        fallback = _load_verified_fallback(
-            cache_dir,
-            registry_url=norm_url,
-            root_sha256=root_sha256,
-            fallback_reason=reason,
-        )
-        if fallback is not None:
-            return fallback
+        with _cache_commit_lock(cache_dir):
+            fallback = _load_verified_fallback(
+                cache_dir,
+                registry_url=norm_url,
+                root_sha256=root_sha256,
+                fallback_reason=reason,
+            )
+            if fallback is not None:
+                try:
+                    _ensure_preview_site_ready(fallback.site_dir)
+                    if acquire_lease:
+                        parsed = _parse_snapshot_lease_target(fallback.site_dir)
+                        if parsed is not None:
+                            acquired_lease = _open_lease_unlocked(parsed[0], parsed[1])
+                except Exception as lease_exc:
+                    if acquired_lease is not None:
+                        acquired_lease.release()
+                    raise RegistrySyncError(
+                        f"回退快照启动交接失败: {lease_exc}"
+                    ) from lease_exc
+                return fallback, acquired_lease
         raise RegistrySyncError(
             f"同步官方签名快照失败，且本地没有可用的已验证缓存快照。失败原因: {reason}"
         ) from exc
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def sync_and_build_snapshot(
+    *,
+    registry_url: str,
+    root_path: Path,
+    cache_dir: Path,
+    registry_repo: str = "",
+    site_title: str = "Lumichera 插件目录",
+) -> SyncResult:
+    """从官方 Registry 同步 TUF 签名快照并构建本地静态面板，失败时回退至已验证缓存。"""
+    result, _ = _sync_and_build_snapshot_impl(
+        registry_url=registry_url,
+        root_path=root_path,
+        cache_dir=cache_dir,
+        registry_repo=registry_repo,
+        site_title=site_title,
+        acquire_lease=False,
+    )
+    return result
+
+
+@contextlib.contextmanager
+def synced_preview_snapshot(
+    *,
+    registry_url: str,
+    root_path: Path,
+    cache_dir: Path,
+    registry_repo: str = "",
+    site_title: str = "Lumichera 插件目录",
+) -> Iterator[SyncResult]:
+    """同步并在缓存提交锁内原子取得所选快照（含回退快照）的租约后返回预览使用。"""
+    result, lease = _sync_and_build_snapshot_impl(
+        registry_url=registry_url,
+        root_path=root_path,
+        cache_dir=cache_dir,
+        registry_repo=registry_repo,
+        site_title=site_title,
+        acquire_lease=True,
+    )
+    try:
+        yield result
+    finally:
+        if lease is not None:
+            lease.release()
+
+
+@contextlib.contextmanager
+def lease_active_verified_snapshot(
+    *,
+    registry_url: str,
+    root_path: Path,
+    cache_dir: Path,
+    fallback_reason: str = "",
+) -> Iterator[SyncResult]:
+    """在缓存提交锁内重新选中当前已验证的活动快照并持有租约。"""
+    norm_url = _normalize_registry_url(registry_url)
+    _, root_sha256 = _read_root_bytes(root_path)
+    resolved_cache = cache_dir.resolve()
+    lease: _SnapshotLease | None = None
+    with _cache_commit_lock(resolved_cache):
+        active = _load_verified_fallback(
+            resolved_cache,
+            registry_url=norm_url,
+            root_sha256=root_sha256,
+            fallback_reason=fallback_reason,
+        )
+        if active is None:
+            raise RegistrySyncError("本地缓存中没有可用的已验证活动快照")
+        _ensure_preview_site_ready(active.site_dir)
+        parsed = _parse_snapshot_lease_target(active.site_dir)
+        if parsed is not None:
+            lease = _open_lease_unlocked(parsed[0], parsed[1])
+    try:
+        yield active
+    finally:
+        if lease is not None:
+            lease.release()

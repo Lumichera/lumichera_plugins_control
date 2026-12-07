@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import http.server
@@ -23,7 +24,15 @@ from app.config import (
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.manifest import ManifestValidationError, inspect_expand_zip
 from app.panel_builder import PanelBuildError, build_panel, verify_panel_output
-from app.registry_sync import RegistrySyncError, hold_snapshot_lease, sync_and_build_snapshot
+from app.registry_sync import (
+    RegistrySyncError,
+    SyncResult,
+    _ensure_preview_site_ready,
+    hold_snapshot_lease,
+    lease_active_verified_snapshot,
+    sync_and_build_snapshot,
+    synced_preview_snapshot,
+)
 from app.verifier import (
     ReleaseAssetsError,
     ReleaseContext,
@@ -278,19 +287,27 @@ class _NoCacheStaticHandler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
 
-def _serve_panel_dir(directory: Path, host: str, port: int) -> int:
-    with hold_snapshot_lease(directory):
-        handler = functools.partial(_NoCacheStaticHandler, directory=str(directory))
-        server = http.server.ThreadingHTTPServer((host, port), handler)
-        actual_port = server.server_address[1]
-        print(f"静态只读面板本地预览: http://{host}:{actual_port}/", flush=True)
-        print(f"静态根目录: {directory}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
+def _serve_panel_dir(directory: Path, host: str, port: int, *, acquire_lease: bool = True) -> int:
+    lease_ctx = hold_snapshot_lease(directory) if acquire_lease else contextlib.nullcontext()
+    try:
+        with lease_ctx:
+            _ensure_preview_site_ready(directory)
+            handler = functools.partial(_NoCacheStaticHandler, directory=str(directory))
+            server = http.server.ThreadingHTTPServer((host, port), handler)
+            try:
+                _ensure_preview_site_ready(directory)
+                actual_port = server.server_address[1]
+                print(f"静态只读面板本地预览: http://{host}:{actual_port}/", flush=True)
+                print(f"静态根目录: {directory}", flush=True)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+            finally:
+                server.server_close()
+    except (FileNotFoundError, OSError) as exc:
+        print(f"静态面板预览启动失败: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -323,22 +340,7 @@ def _cmd_preview_panel(args: argparse.Namespace) -> int:
     return _serve_panel_dir(directory, args.host, args.port)
 
 
-def _cmd_sync_preview(args: argparse.Namespace) -> int:
-    try:
-        result = sync_and_build_snapshot(
-            registry_url=args.registry_url,
-            root_path=Path(args.root),
-            cache_dir=Path(args.cache_dir),
-            registry_repo=args.registry_repo,
-            site_title=args.site_title,
-        )
-    except RegistrySyncError as exc:
-        if args.json:
-            print(_dump_json({"ok": False, "error": str(exc)}))
-        else:
-            print(f"错误: {exc}", file=sys.stderr)
-        return 1
-
+def _print_sync_summary(result: SyncResult, *, as_json: bool) -> None:
     payload = {
         "ok": True,
         "used_fallback": result.used_fallback,
@@ -357,32 +359,69 @@ def _cmd_sync_preview(args: argparse.Namespace) -> int:
         },
         "synced_at": result.synced_at,
     }
-    if args.json:
+    if as_json:
         print(_dump_json(payload), flush=True)
+        return
+    if result.used_fallback:
+        print(f"[回退警告] 同步最新签名快照失败: {result.fallback_reason}", file=sys.stderr, flush=True)
+        print(
+            f"[回退快照] 已启用上次验签且构建成功的快照 {result.snapshot_id} "
+            f"(目录修订 #{result.catalog_revision}, SHA-512={result.catalog_sha512[:16]}..., "
+            f"撤销修订 #{result.revocations_revision}, SHA-512={result.revocations_sha512[:16]}..., "
+            f"同步时间 {result.synced_at})",
+            file=sys.stderr,
+            flush=True,
+        )
     else:
-        if result.used_fallback:
-            print(f"[回退警告] 同步最新签名快照失败: {result.fallback_reason}", file=sys.stderr, flush=True)
-            print(
-                f"[回退快照] 已启用上次验签且构建成功的快照 {result.snapshot_id} "
-                f"(目录修订 #{result.catalog_revision}, SHA-512={result.catalog_sha512[:16]}..., "
-                f"撤销修订 #{result.revocations_revision}, SHA-512={result.revocations_sha512[:16]}..., "
-                f"同步时间 {result.synced_at})",
-                file=sys.stderr,
-                flush=True,
-            )
-        else:
-            print(
-                f"已同步并验签最新官方快照 {result.snapshot_id} "
-                f"(TUF root={result.root_version}/targets={result.targets_version}/"
-                f"snapshot={result.snapshot_version}/timestamp={result.timestamp_version}; "
-                f"目录修订 #{result.catalog_revision}, SHA-512={result.catalog_sha512[:16]}...; "
-                f"撤销修订 #{result.revocations_revision}, SHA-512={result.revocations_sha512[:16]}...)",
-                flush=True,
-            )
+        print(
+            f"已同步并验签最新官方快照 {result.snapshot_id} "
+            f"(TUF root={result.root_version}/targets={result.targets_version}/"
+            f"snapshot={result.snapshot_version}/timestamp={result.timestamp_version}; "
+            f"目录修订 #{result.catalog_revision}, SHA-512={result.catalog_sha512[:16]}...; "
+            f"撤销修订 #{result.revocations_revision}, SHA-512={result.revocations_sha512[:16]}...)",
+            flush=True,
+        )
 
-    if args.sync_only:
-        return 0
-    return _serve_panel_dir(result.site_dir, args.host, args.port)
+
+def _cmd_sync_preview(args: argparse.Namespace) -> int:
+    try:
+        if args.sync_only:
+            result = sync_and_build_snapshot(
+                registry_url=args.registry_url,
+                root_path=Path(args.root),
+                cache_dir=Path(args.cache_dir),
+                registry_repo=args.registry_repo,
+                site_title=args.site_title,
+            )
+            _print_sync_summary(result, as_json=args.json)
+            return 0
+
+        with synced_preview_snapshot(
+            registry_url=args.registry_url,
+            root_path=Path(args.root),
+            cache_dir=Path(args.cache_dir),
+            registry_repo=args.registry_repo,
+            site_title=args.site_title,
+        ) as result:
+            try:
+                _ensure_preview_site_ready(result.site_dir)
+            except FileNotFoundError:
+                with lease_active_verified_snapshot(
+                    registry_url=args.registry_url,
+                    root_path=Path(args.root),
+                    cache_dir=Path(args.cache_dir),
+                    fallback_reason="已选快照目录不可用，已切换至当前已验证活动快照",
+                ) as active:
+                    _print_sync_summary(active, as_json=args.json)
+                    return _serve_panel_dir(active.site_dir, args.host, args.port, acquire_lease=False)
+            _print_sync_summary(result, as_json=args.json)
+            return _serve_panel_dir(result.site_dir, args.host, args.port, acquire_lease=False)
+    except RegistrySyncError as exc:
+        if args.json:
+            print(_dump_json({"ok": False, "error": str(exc)}))
+        else:
+            print(f"错误: {exc}", file=sys.stderr)
+        return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
