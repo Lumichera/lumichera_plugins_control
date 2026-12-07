@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -1100,6 +1101,169 @@ class RegistrySyncPreviewTest(unittest.TestCase):
             self.assertTrue(ok_payload["ok"])
             self.assertTrue(ok_payload["used_fallback"])
             self.assertEqual(ok_payload["snapshot_id"], res1.snapshot_id)
+
+    def test_preview_panel_handles_commit_lock_timeout_cleanly_and_recovers_after_unlock(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            (base / "cat.json").write_bytes(_make_catalog(1))
+            (base / "rev.json").write_bytes(_make_revocations(1))
+            cache_dir = base / "cache"
+            site_dir = cache_dir / "snapshots" / "batch-lock-timeout" / "site"
+
+            build_out = io.StringIO()
+            with redirect_stdout(build_out):
+                rc_build = main([
+                    "build-panel",
+                    "--catalog", str(base / "cat.json"),
+                    "--revocations", str(base / "rev.json"),
+                    "--output-dir", str(site_dir),
+                ])
+            self.assertEqual(rc_build, 0)
+
+            repo_root = Path(__file__).resolve().parent.parent
+            child_env = dict(os.environ)
+            child_env["PYTHONIOENCODING"] = "utf-8"
+            child_env["PYTHONUTF8"] = "1"
+            child_env["PYTHONPATH"] = str(repo_root)
+
+            lock_path = cache_dir / ".commit.lock"
+            lock_path.write_bytes(b"\0")
+            lock_fh = lock_path.open("r+b")
+            locked = False
+            try:
+                fd = lock_fh.fileno()
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_fh.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+
+                harness = (
+                    "import sys\n"
+                    "from app import cli, registry_sync\n"
+                    "registry_sync.DEFAULT_CACHE_LOCK_TIMEOUT_SECONDS = 0.25\n"
+                    "raise SystemExit(cli.main(sys.argv[1:]))\n"
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-u",
+                        "-c",
+                        harness,
+                        "preview-panel",
+                        "--dir",
+                        str(site_dir),
+                        "--port",
+                        "0",
+                    ],
+                    cwd=str(repo_root),
+                    env=child_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertNotIn("静态只读面板本地预览:", proc.stdout)
+                self.assertNotIn("Traceback", proc.stdout)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertIn("静态面板预览启动失败:", proc.stderr)
+                self.assertIn("等待缓存提交文件锁超时", proc.stderr)
+                self.assertIn(str(lock_path.resolve()), proc.stderr)
+                self.assertIn(str(site_dir.resolve()), proc.stderr)
+                self.assertEqual(_active_leased_batches(cache_dir), set())
+            finally:
+                try:
+                    if locked:
+                        fd = lock_fh.fileno()
+                        if os.name == "nt":
+                            import msvcrt
+
+                            lock_fh.seek(0)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    lock_fh.close()
+
+            # Once lock is released, a fresh preview-panel process serves HTTP 200.
+            preview_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    "app.cli",
+                    "preview-panel",
+                    "--dir",
+                    str(site_dir),
+                    "--port",
+                    "0",
+                ],
+                cwd=str(repo_root),
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            try:
+                assert preview_proc.stdout is not None
+                line_queue: queue.Queue[str | None] = queue.Queue()
+
+                def _read_stdout() -> None:
+                    assert preview_proc.stdout is not None
+                    for raw_line in preview_proc.stdout:
+                        line_queue.put(raw_line)
+                    line_queue.put(None)
+
+                reader = threading.Thread(target=_read_stdout, daemon=True)
+                reader.start()
+
+                preview_url = ""
+                captured: list[str] = []
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    remaining = max(0.05, deadline - time.monotonic())
+                    try:
+                        line = line_queue.get(timeout=min(0.2, remaining))
+                    except queue.Empty:
+                        if preview_proc.poll() is not None:
+                            break
+                        continue
+                    if line is None:
+                        break
+                    captured.append(line)
+                    matched = re.search(r"静态只读面板本地预览:\s*(http://127\.0\.0\.1:\d+/)", line)
+                    if matched:
+                        preview_url = matched.group(1)
+                        break
+
+                self.assertTrue(
+                    preview_url,
+                    f"Did not find preview URL in stdout: {captured!r}",
+                )
+                with urllib.request.urlopen(preview_url, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = resp.read().decode("utf-8", errors="replace").lower()
+                self.assertIn("<!doctype html>", body)
+            finally:
+                preview_proc.terminate()
+                try:
+                    preview_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    preview_proc.kill()
+                    preview_proc.wait(timeout=5)
+                if preview_proc.stdout is not None:
+                    preview_proc.stdout.close()
+                if preview_proc.stderr is not None:
+                    preview_proc.stderr.close()
 
     def test_offline_cli_commands_do_not_require_tuf_dependency(self):
         real_import = builtins.__import__

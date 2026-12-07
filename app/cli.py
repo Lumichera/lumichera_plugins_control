@@ -305,7 +305,7 @@ def _serve_panel_dir(directory: Path, host: str, port: int, *, acquire_lease: bo
                     pass
             finally:
                 server.server_close()
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, RegistrySyncError) as exc:
         print(f"静态面板预览启动失败: {exc}", file=sys.stderr)
         return 1
     return 0

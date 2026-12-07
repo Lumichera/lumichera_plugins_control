@@ -36,6 +36,10 @@ class RegistrySyncError(RuntimeError):
     """官方签名快照同步失败且本地无可用的已验证缓存快照。"""
 
 
+class CacheLockTimeoutError(RegistrySyncError):
+    """等待缓存提交锁超时。"""
+
+
 @dataclass(frozen=True)
 class SyncResult:
     site_dir: Path
@@ -345,14 +349,18 @@ def _get_cache_thread_lock(cache_dir: Path) -> threading.Lock:
         return lock
 
 
+DEFAULT_CACHE_LOCK_TIMEOUT_SECONDS = 30.0
+
+
 @contextlib.contextmanager
-def _cache_commit_lock(cache_dir: Path, *, timeout_seconds: float = 30.0) -> Iterator[None]:
+def _cache_commit_lock(cache_dir: Path, *, timeout_seconds: float | None = None) -> Iterator[None]:
     """缓存级跨进程与线程提交锁：串行化读取最新状态、单调复核、原子提交与清理。"""
     cache_dir.mkdir(parents=True, exist_ok=True)
     lock_path = cache_dir / ".commit.lock"
+    effective_timeout = DEFAULT_CACHE_LOCK_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     thread_lock = _get_cache_thread_lock(cache_dir)
-    if not thread_lock.acquire(timeout=timeout_seconds):
-        raise RuntimeError(f"等待缓存提交线程锁超时: {cache_dir}")
+    if not thread_lock.acquire(timeout=effective_timeout):
+        raise CacheLockTimeoutError(f"等待缓存提交线程锁超时 ({effective_timeout:.1f}s): {cache_dir}")
     handle = None
     locked = False
     try:
@@ -365,7 +373,7 @@ def _cache_commit_lock(cache_dir: Path, *, timeout_seconds: float = 30.0) -> Ite
         if os.name == "nt":
             import msvcrt
 
-            deadline = time.monotonic() + timeout_seconds
+            deadline = time.monotonic() + effective_timeout
             while True:
                 handle.seek(0)
                 try:
@@ -374,13 +382,25 @@ def _cache_commit_lock(cache_dir: Path, *, timeout_seconds: float = 30.0) -> Ite
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
-                        raise RuntimeError(f"等待缓存提交文件锁超时: {lock_path}")
+                        raise CacheLockTimeoutError(
+                            f"等待缓存提交文件锁超时 ({effective_timeout:.1f}s): {lock_path}"
+                        )
                     time.sleep(0.02)
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
+            deadline = time.monotonic() + effective_timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise CacheLockTimeoutError(
+                            f"等待缓存提交文件锁超时 ({effective_timeout:.1f}s): {lock_path}"
+                        )
+                    time.sleep(0.02)
         yield
     finally:
         try:
@@ -476,9 +496,12 @@ def hold_snapshot_lease(site_dir: Path) -> Iterator[None]:
         return
 
     cache_dir, batch_name = parsed
-    with _cache_commit_lock(cache_dir):
-        _ensure_preview_site_ready(resolved)
-        lease = _open_lease_unlocked(cache_dir, batch_name)
+    try:
+        with _cache_commit_lock(cache_dir):
+            _ensure_preview_site_ready(resolved)
+            lease = _open_lease_unlocked(cache_dir, batch_name)
+    except CacheLockTimeoutError as exc:
+        raise CacheLockTimeoutError(f"无法为快照目录 {resolved} 登记预览租约: {exc}") from exc
     try:
         yield
     finally:
@@ -997,6 +1020,13 @@ def _sync_and_build_snapshot_impl(
                             f"回退快照启动交接失败: {lease_exc}"
                         ) from lease_exc
                     return fallback, acquired_lease
+        except CacheLockTimeoutError as lock_exc:
+            if acquired_lease is not None:
+                acquired_lease.release()
+                acquired_lease = None
+            raise RegistrySyncError(
+                f"同步官方签名快照失败，且无法读取或锁定本地缓存 ({lock_exc})。同步失败原因: {reason}"
+            ) from lock_exc
         except RegistrySyncError:
             raise
         except Exception as lock_exc:
