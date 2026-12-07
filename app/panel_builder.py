@@ -1,82 +1,537 @@
 """静态只读面板产物生成器（随官方 Registry GitHub Pages 一起发布）。
 
 职责：
-1. 读取同一次发布的公开目录 ``catalog.json``、撤销清单 ``revocations.json`` 及可选的验包结果文件/目录；
-2. 对验包结果执行 ``sanitize_public_verification_report`` 脱敏裁剪，确保只发布可公开摘要；
-3. 核对并复制通过安全与尺寸校验的静态 PNG 图标（校验 SHA-256 与 PNG IHDR）；缺失或不合规时自动回退占位图；
-4. 输出可直接部署到 GitHub Pages 的纯静态站点（``index.html``、``assets/``、``panel-config.json``、``data/``、``icons/``）。
+1. 读取并严格校验同一次发布的两个签名逻辑目标 ``catalog.json`` 与 ``revocations.json``，
+   原样保留两份目标的原始字节与 SHA-512 摘要，绝不改写或重序列化签名目标；
+2. 校验并关联同批次公开验包摘要（拒绝同键冲突报告，
+   仅保留与已签名制品身份匹配的报告）；
+3. 核对并复制由同批次目标或已关联公开元数据引用、且通过 PNG 尺寸与 SHA-256 校验的静态图标，
+   其余插件在面板独立元数据中标记占位图回退；
+4. 全部校验通过后再写入可部署到 GitHub Pages 的纯静态站点，并在 ``panel-config.json``
+   中记录同批次所有数据文件摘要供浏览器核对。
 """
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
+import re
 import shutil
-import struct
-import tempfile
-import zlib
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+from app.artifacts import (
+    ArtifactValidationError,
+    validate_artifact_platform,
+    validate_artifacts_no_overlap,
+    validate_file_size,
+    validate_github_release_download_url,
+    validate_github_repo,
+    validate_service_version_bounds,
+)
+from app.config import (
+    CATALOG_TARGET_FORMAT,
+    EXPAND_MODES,
+    PUBLISHABLE_EXPAND_TYPES,
+    REVOCATIONS_TARGET_FORMAT,
+    REVOCATION_SCOPES,
+    SIGNED_TARGET_SCHEMA_VERSION,
+)
 from app.icons import IconValidationError, validate_registry_png_icon
-from app.verifier import sanitize_public_verification_report
+from app.ids import ITEM_ID_HINT, is_valid_item_id
+from app.semver import (
+    parse_release_version,
+    parse_version_range_expr,
+    version_sort_key,
+)
+from app.verifier import (
+    ReleaseAssetsError,
+    validate_public_verification_summary,
+)
 
 PANEL_ASSETS_DIR = Path(__file__).resolve().parent / "panel_assets"
+
+_SHA1_LOWER_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class PanelBuildError(ValueError):
     """构建静态只读面板时输入快照无效或一致性校验失败。"""
 
 
-def _load_json_file(path: Path, label: str) -> Any:
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _read_raw_json(path: Path, label: str) -> tuple[bytes, Any]:
     if not path.is_file():
         raise PanelBuildError(f"未找到 {label}: {path}")
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise PanelBuildError(f"读取 {label} 失败 ({path}): {exc}") from exc
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PanelBuildError(f"解析 {label} 失败 ({path}): {exc}") from exc
+    return raw_bytes, parsed
 
 
-def _collect_verifications(source: Path | None) -> list[dict[str, Any]]:
-    """从单个 JSON 文件或报告目录加载并脱敏公开校验结果。"""
+def _validate_flat_zip_filename(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise PanelBuildError(f"{field_name} 必须是非空字符串")
+    if raw != raw.strip():
+        raise PanelBuildError(f"{field_name} 不能包含首尾空白: {raw!r}")
+    if "\x00" in raw or "/" in raw or "\\" in raw or ":" in raw:
+        raise PanelBuildError(f"{field_name} 不得包含目录分隔符、盘符或空字符: {raw!r}")
+    if raw in {".", ".."} or ".." in raw:
+        raise PanelBuildError(f"{field_name} 包含非法路径片段: {raw!r}")
+    if not raw.lower().endswith(".zip"):
+        raise PanelBuildError(f"{field_name} 必须为 .zip 文件名: {raw!r}")
+    return raw
+
+
+def _safe_http_url(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip()
+    if not val or any(ch.isspace() for ch in val):
+        return ""
+    parsed = urlparse(val)
+    if parsed.scheme.lower() in {"https", "http"} and parsed.hostname:
+        return val
+    return ""
+
+
+def validate_signed_catalog(raw: Any) -> dict[str, Any]:
+    """按签名目标契约严格校验 ``catalog.json``（只读校验，不修改输入对象）。"""
+    if not isinstance(raw, dict):
+        raise PanelBuildError("catalog.json 根节点必须是 JSON 对象")
+
+    if raw.get("format") != CATALOG_TARGET_FORMAT:
+        raise PanelBuildError(
+            f"catalog.json 的 format 必须为 {CATALOG_TARGET_FORMAT!r}，收到 {raw.get('format')!r}"
+        )
+
+    schema_version = raw.get("schema_version")
+    if not _is_strict_int(schema_version) or schema_version != SIGNED_TARGET_SCHEMA_VERSION:
+        raise PanelBuildError(f"catalog.json 的 schema_version 必须为整数 {SIGNED_TARGET_SCHEMA_VERSION}")
+
+    revision = raw.get("revision")
+    if not _is_strict_int(revision) or revision < 1:
+        raise PanelBuildError("catalog.json 的 revision 必须是正整数 (>= 1)")
+
+    plugins = raw.get("plugins")
+    if not isinstance(plugins, list) or not plugins:
+        raise PanelBuildError("catalog.json 的 plugins 必须是非空数组")
+
+    seen_plugin_ids: set[str] = set()
+    version_count = 0
+    artifact_count = 0
+
+    for p_idx, plugin in enumerate(plugins):
+        p_prefix = f"catalog.plugins[{p_idx}]"
+        if not isinstance(plugin, dict):
+            raise PanelBuildError(f"{p_prefix} 必须是 JSON 对象")
+
+        plugin_id = plugin.get("plugin_id")
+        if not isinstance(plugin_id, str) or not plugin_id or plugin_id != plugin_id.strip() or not is_valid_item_id(plugin_id):
+            raise PanelBuildError(f"{p_prefix}.plugin_id 缺失或无效：{ITEM_ID_HINT}")
+        if plugin_id in seen_plugin_ids:
+            raise PanelBuildError(f"catalog.json 包含重复的 plugin_id: {plugin_id!r}")
+        seen_plugin_ids.add(plugin_id)
+
+        repo = validate_github_repo(plugin.get("repo"), error_cls=PanelBuildError)
+
+        plugin_type = plugin.get("type")
+        if not isinstance(plugin_type, str) or plugin_type not in PUBLISHABLE_EXPAND_TYPES:
+            raise PanelBuildError(
+                f"{p_prefix} ({plugin_id}).type 无效: {plugin_type!r}（仅允许 {', '.join(PUBLISHABLE_EXPAND_TYPES)}）"
+            )
+
+        name = plugin.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise PanelBuildError(f"{p_prefix} ({plugin_id}).name 必须是非空字符串")
+
+        versions = plugin.get("versions")
+        if not isinstance(versions, list):
+            raise PanelBuildError(f"{p_prefix} ({plugin_id}).versions 必须是数组")
+
+        seen_versions: set[str] = set()
+        for v_idx, ver in enumerate(versions):
+            v_prefix = f"{p_prefix} ({plugin_id}).versions[{v_idx}]"
+            if not isinstance(ver, dict):
+                raise PanelBuildError(f"{v_prefix} 必须是 JSON 对象")
+
+            ver_str = ver.get("version")
+            try:
+                sv = parse_release_version(ver_str)  # type: ignore[arg-type]
+            except ValueError as exc:
+                raise PanelBuildError(f"{v_prefix}.version 无效: {exc}") from exc
+            if ver_str in seen_versions:
+                raise PanelBuildError(f"插件 {plugin_id!r} 包含重复版本: {ver_str!r}")
+            seen_versions.add(ver_str)
+
+            expected_channel = "prerelease" if sv.is_prerelease else "stable"
+            channel = ver.get("channel")
+            if channel != expected_channel:
+                raise PanelBuildError(
+                    f"{v_prefix} ({ver_str}).channel 无效: 收到 {channel!r}，预期 {expected_channel!r}"
+                )
+
+            mode = ver.get("mode")
+            if not isinstance(mode, str) or mode not in EXPAND_MODES:
+                raise PanelBuildError(
+                    f"{v_prefix} ({ver_str}).mode 缺失或无效: {mode!r}（必须为 {' / '.join(EXPAND_MODES)}）"
+                )
+
+            commit_sha = ver.get("commit_sha")
+            if not isinstance(commit_sha, str) or not _SHA1_LOWER_RE.fullmatch(commit_sha):
+                raise PanelBuildError(f"{v_prefix} ({ver_str}).commit_sha 必须是 40 位小写十六进制 SHA-1")
+
+            release_id = ver.get("release_id")
+            if not _is_strict_int(release_id) or release_id <= 0:
+                raise PanelBuildError(f"{v_prefix} ({ver_str}).release_id 必须是正整数")
+
+            artifacts = ver.get("artifacts")
+            if not isinstance(artifacts, list) or not artifacts:
+                raise PanelBuildError(f"{v_prefix} ({ver_str}).artifacts 必须是非空数组")
+
+            seen_files: set[str] = set()
+            for a_idx, art in enumerate(artifacts):
+                a_prefix = f"{v_prefix} ({ver_str}).artifacts[{a_idx}]"
+                if not isinstance(art, dict):
+                    raise PanelBuildError(f"{a_prefix} 必须是 JSON 对象")
+
+                asset_id = art.get("asset_id")
+                if not _is_strict_int(asset_id) or asset_id <= 0:
+                    raise PanelBuildError(f"{a_prefix}.asset_id 必须是正整数")
+
+                filename = _validate_flat_zip_filename(art.get("file"), f"{a_prefix}.file")
+                if filename in seen_files:
+                    raise PanelBuildError(f"{v_prefix} ({ver_str}) 包含重复制品文件名: {filename!r}")
+                seen_files.add(filename)
+
+                validate_github_release_download_url(
+                    art.get("download_url"),
+                    repo=repo,
+                    version=ver_str,
+                    filename=filename,
+                    error_cls=PanelBuildError,
+                )
+
+                raw_os = art.get("os")
+                raw_arch = art.get("arch")
+                if not isinstance(raw_os, str) or not isinstance(raw_arch, str):
+                    raise PanelBuildError(f"{a_prefix} 的 os 与 arch 必须是字符串")
+                try:
+                    validate_artifact_platform(raw_os, raw_arch, mode=mode)
+                except ArtifactValidationError as exc:
+                    raise PanelBuildError(f"{a_prefix} ({filename}) 平台无效: {exc}") from exc
+
+                validate_service_version_bounds(
+                    art,
+                    field_prefix=f"{a_prefix} ({filename})",
+                    require_keys=True,
+                    allow_null=True,
+                    strict_release_semver=True,
+                    error_cls=PanelBuildError,
+                )
+
+                try:
+                    validate_file_size(art.get("size"))
+                except ArtifactValidationError as exc:
+                    raise PanelBuildError(f"{a_prefix} ({filename}).size 无效: {exc}") from exc
+
+                sha256 = art.get("sha256")
+                if not isinstance(sha256, str) or not _SHA256_LOWER_RE.fullmatch(sha256):
+                    raise PanelBuildError(
+                        f"{a_prefix} ({filename}).sha256 必须是 64 位小写十六进制字符串"
+                    )
+
+            try:
+                validate_artifacts_no_overlap(artifacts, allow_null_bounds=True)
+            except ArtifactValidationError as exc:
+                raise PanelBuildError(f"{v_prefix} ({ver_str}) 制品区间交叠: {exc}") from exc
+
+            version_count += 1
+            artifact_count += len(artifacts)
+
+    return {
+        "revision": revision,
+        "plugin_count": len(plugins),
+        "version_count": version_count,
+        "artifact_count": artifact_count,
+    }
+
+
+def validate_signed_revocations(raw: Any) -> dict[str, Any]:
+    """按签名目标契约严格校验 ``revocations.json``（只读校验，不修改输入对象）。"""
+    if not isinstance(raw, dict):
+        raise PanelBuildError("revocations.json 根节点必须是 JSON 对象")
+
+    if raw.get("format") != REVOCATIONS_TARGET_FORMAT:
+        raise PanelBuildError(
+            f"revocations.json 的 format 必须为 {REVOCATIONS_TARGET_FORMAT!r}，收到 {raw.get('format')!r}"
+        )
+
+    schema_version = raw.get("schema_version")
+    if not _is_strict_int(schema_version) or schema_version != SIGNED_TARGET_SCHEMA_VERSION:
+        raise PanelBuildError(
+            f"revocations.json 的 schema_version 必须为整数 {SIGNED_TARGET_SCHEMA_VERSION}"
+        )
+
+    revision = raw.get("revision")
+    if not _is_strict_int(revision) or revision < 1:
+        raise PanelBuildError("revocations.json 的 revision 必须是正整数 (>= 1)")
+
+    rules = raw.get("rules")
+    if not isinstance(rules, list):
+        raise PanelBuildError("revocations.json 缺少有效的 rules 数组")
+
+    releases = raw.get("releases")
+    if not isinstance(releases, list):
+        raise PanelBuildError("revocations.json 缺少有效的 releases 数组")
+
+    released_ids: set[str] = set()
+    for idx, rel_id in enumerate(releases):
+        if not isinstance(rel_id, str) or not rel_id or rel_id != rel_id.strip():
+            raise PanelBuildError(f"revocations.releases[{idx}] 必须是非空且无首尾空白的规则 ID 字符串")
+        if rel_id in released_ids:
+            raise PanelBuildError(f"revocations.releases 包含重复解除 ID: {rel_id!r}")
+        released_ids.add(rel_id)
+
+    seen_rule_ids: set[str] = set()
+    for idx, rule in enumerate(rules):
+        r_prefix = f"revocations.rules[{idx}]"
+        if not isinstance(rule, dict):
+            raise PanelBuildError(f"{r_prefix} 必须是 JSON 对象")
+
+        rule_id = rule.get("id")
+        if not isinstance(rule_id, str) or not rule_id or rule_id != rule_id.strip():
+            raise PanelBuildError(f"{r_prefix}.id 必须是非空且无首尾空白的字符串")
+        if rule_id in seen_rule_ids:
+            raise PanelBuildError(f"revocations.rules 包含重复规则 ID: {rule_id!r}")
+        if rule_id in released_ids:
+            raise PanelBuildError(
+                f"规则 ID {rule_id!r} 同时出现在生效 rules 与解除 releases 中，状态冲突"
+            )
+        seen_rule_ids.add(rule_id)
+
+        plugin_id = rule.get("plugin_id")
+        if not isinstance(plugin_id, str) or not plugin_id or plugin_id != plugin_id.strip() or not is_valid_item_id(plugin_id):
+            raise PanelBuildError(f"{r_prefix} ({rule_id}).plugin_id 缺失或无效：{ITEM_ID_HINT}")
+
+        scope = rule.get("scope")
+        if not isinstance(scope, str) or scope not in REVOCATION_SCOPES:
+            raise PanelBuildError(
+                f"{r_prefix} ({rule_id}).scope 无效: {scope!r}（仅允许 {', '.join(REVOCATION_SCOPES)}）"
+            )
+
+        raw_vrange = rule.get("version_range")
+        if raw_vrange is not None and not isinstance(raw_vrange, str):
+            raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 必须是字符串")
+        vrange = (raw_vrange or "").strip()
+
+        raw_sha = rule.get("sha256")
+        if raw_sha is not None and not isinstance(raw_sha, str):
+            raise PanelBuildError(f"{r_prefix} ({rule_id}).sha256 必须是字符串")
+        sha_val = raw_sha or ""
+
+        if scope == "plugin":
+            if vrange:
+                raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=plugin 时不得填写 version_range")
+            if sha_val:
+                raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=plugin 时不得填写 sha256")
+        elif scope == "version":
+            if not vrange:
+                raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=version 时必须填写 version_range")
+            try:
+                parse_version_range_expr(vrange)
+            except ValueError as exc:
+                raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 无效: {exc}") from exc
+            if sha_val:
+                raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=version 时不得填写 sha256")
+        elif scope == "sha256":
+            if not _SHA256_LOWER_RE.fullmatch(sha_val):
+                raise PanelBuildError(
+                    f"{r_prefix} ({rule_id}) scope=sha256 时必须填写 64 位小写十六进制 sha256"
+                )
+            if vrange:
+                try:
+                    parse_version_range_expr(vrange)
+                except ValueError as exc:
+                    raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 无效: {exc}") from exc
+
+        reason = rule.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise PanelBuildError(f"{r_prefix} ({rule_id}).reason 必须是非空的公开原因")
+
+    return {
+        "revision": revision,
+        "active_revocation_count": len(rules),
+        "released_revocation_count": len(releases),
+    }
+
+
+def _load_raw_verification_entries(source: Path | None) -> list[tuple[str, dict[str, Any]]]:
     if source is None:
         return []
-    raw_items: list[dict[str, Any]] = []
-    if source.is_file():
-        data = _load_json_file(source, "verifications")
-        if isinstance(data, list):
-            raw_items.extend(x for x in data if isinstance(x, dict))
-        elif isinstance(data, dict):
-            if isinstance(data.get("items"), list):
-                raw_items.extend(x for x in data["items"] if isinstance(x, dict))
-            elif data.get("plugin_id") and data.get("version"):
-                raw_items.append(data)
+    entries: list[tuple[str, dict[str, Any]]] = []
+
+    def _extract_from_doc(doc: Any, label: str) -> None:
+        if isinstance(doc, list):
+            for idx, item in enumerate(doc):
+                if not isinstance(item, dict):
+                    raise PanelBuildError(f"{label}[{idx}] 必须是 JSON 对象")
+                entries.append((f"{label}[{idx}]", item))
+        elif isinstance(doc, dict):
+            if isinstance(doc.get("items"), list):
+                for idx, item in enumerate(doc["items"]):
+                    if not isinstance(item, dict):
+                        raise PanelBuildError(f"{label}.items[{idx}] 必须是 JSON 对象")
+                    entries.append((f"{label}.items[{idx}]", item))
+            elif "plugin_id" in doc or "version" in doc or "artifacts" in doc:
+                entries.append((label, doc))
             else:
-                raw_items.extend(v for v in data.values() if isinstance(v, dict))
+                raise PanelBuildError(f"{label} 不是有效的验包报告或报告列表")
         else:
-            raise PanelBuildError("verifications JSON 格式无效")
+            raise PanelBuildError(f"{label} JSON 格式无效")
+
+    if source.is_file():
+        _, doc = _read_raw_json(source, f"verifications ({source.name})")
+        _extract_from_doc(doc, source.name)
     elif source.is_dir():
         for fp in sorted(source.rglob("*.json")):
-            data = _load_json_file(fp, f"verification report {fp.name}")
-            if isinstance(data, dict) and data.get("plugin_id") and data.get("version"):
-                raw_items.append(data)
-            elif isinstance(data, dict) and isinstance(data.get("items"), list):
-                raw_items.extend(x for x in data["items"] if isinstance(x, dict))
-            elif isinstance(data, list):
-                raw_items.extend(x for x in data if isinstance(x, dict))
+            rel_label = fp.relative_to(source).as_posix()
+            _, doc = _read_raw_json(fp, f"verification report {rel_label}")
+            _extract_from_doc(doc, rel_label)
     else:
         raise PanelBuildError(f"指定的 verifications 路径不存在: {source}")
 
-    dedup: dict[tuple[str, str], dict[str, Any]] = {}
-    for item in raw_items:
-        sanitized = sanitize_public_verification_report(item)
+    return entries
+
+
+def _correlate_verifications(
+    source: Path | None,
+    catalog: dict[str, Any],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], list[str], int]:
+    """加载、按格式入口白名单校验并关联同批次签名目录的公开验包结果。
+
+    - 同 `(plugin_id, version)` 出现内容不一致的多份报告时立即报错并给出可定位来源；
+    - 未在签名目录中命中或与已签名的发布身份、制品及兼容范围不一致的报告不予展示，并记录诊断告警。
+    """
+    raw_entries = _load_raw_verification_entries(source)
+    if not raw_entries:
+        return {}, [], 0
+
+    catalog_index: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    for plugin in catalog["plugins"]:
+        pid = plugin["plugin_id"]
+        for ver in plugin["versions"]:
+            catalog_index[(pid, ver["version"])] = (plugin, ver)
+
+    dedup: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+    for src_label, item in raw_entries:
+        try:
+            sanitized = validate_public_verification_summary(item)
+        except ReleaseAssetsError as exc:
+            raise PanelBuildError(f"公开验包报告无效 ({src_label}): {exc}") from exc
+
         pid = sanitized.get("plugin_id") or ""
         ver = sanitized.get("version") or ""
-        if pid and ver:
-            dedup[(pid, ver)] = sanitized
-    return list(dedup.values())
+        if not pid or not ver:
+            raise PanelBuildError(f"公开验包报告缺少 plugin_id 或 version ({src_label})")
+
+        key = (pid, ver)
+        if key in dedup:
+            prev_label, prev_doc = dedup[key]
+            if prev_doc != sanitized:
+                raise PanelBuildError(
+                    f"检测到冲突的验包报告 ({pid}@{ver}): {prev_label} 与 {src_label} 内容不一致"
+                )
+            continue
+        dedup[key] = (src_label, sanitized)
+
+    corroborated: dict[tuple[str, str], dict[str, Any]] = {}
+    warnings: list[str] = []
+    unmatched_count = 0
+
+    for (pid, ver_str), (src_label, rep) in dedup.items():
+        target = catalog_index.get((pid, ver_str))
+        if target is None:
+            unmatched_count += 1
+            warnings.append(f"忽略未在签名目录中对应的验包报告 {pid}@{ver_str} ({src_label})")
+            continue
+
+        cat_plugin, cat_ver = target
+        mismatch_reason = _check_report_signed_identity(rep, cat_plugin, cat_ver)
+        if mismatch_reason:
+            unmatched_count += 1
+            warnings.append(
+                f"忽略未通过签名制品身份核对的验包报告 {pid}@{ver_str} ({src_label}): {mismatch_reason}"
+            )
+            continue
+
+        corroborated[(pid, ver_str)] = rep
+
+    return corroborated, warnings, unmatched_count
+
+
+def _check_report_signed_identity(
+    rep: dict[str, Any],
+    cat_plugin: dict[str, Any],
+    cat_ver: dict[str, Any],
+) -> str:
+    """核对验包报告与签名目录记录的制品身份，匹配返回空串，否则返回原因。"""
+    rep_release = rep["release"]
+    release_fields = {
+        "repo": cat_plugin["repo"],
+        "commit_sha": cat_ver["commit_sha"],
+        "release_id": cat_ver["release_id"],
+    }
+    for field, signed_value in release_fields.items():
+        if rep_release[field] != signed_value:
+            return f"release.{field} 与签名目录不一致"
+    if rep["type"] != cat_plugin["type"] or rep["mode"] != cat_ver["mode"] or rep["channel"] != cat_ver["channel"]:
+        return "验包报告的 type、mode 或 channel 与签名目录不一致"
+
+    cat_arts = {a["file"]: a for a in cat_ver["artifacts"]}
+    rep_arts_list = rep["artifacts"]
+    rep_arts: dict[str, dict[str, Any]] = {}
+    for art in rep_arts_list:
+        fname = art.get("file") or ""
+        if not fname:
+            return "验包报告包含缺少 file 的制品记录"
+        if fname in rep_arts:
+            return f"验包报告包含重复制品文件名 {fname!r}"
+        rep_arts[fname] = art
+
+    if set(rep_arts.keys()) != set(cat_arts.keys()):
+        return (
+            f"制品文件名集合不一致（报告 {sorted(rep_arts.keys())} != 签名目录 {sorted(cat_arts.keys())}）"
+        )
+
+    for fname, cat_art in cat_arts.items():
+        rep_art = rep_arts[fname]
+        signed_os, signed_arch = validate_artifact_platform(cat_art["os"], cat_art["arch"])
+        signed_fields = {
+            "sha256": cat_art["sha256"],
+            "asset_id": cat_art["asset_id"],
+            "file_size": cat_art["size"],
+            "os": signed_os,
+            "arch": signed_arch,
+            "min_service_version": cat_art["min_service_version"] or "",
+            "max_service_version": cat_art["max_service_version"] or "",
+        }
+        for field, signed_value in signed_fields.items():
+            if rep_art[field] != signed_value:
+                return f"制品 {fname!r} 的 {field} 与签名目录不一致"
+        if rep_art["download_url"] and rep_art["download_url"] != cat_art["download_url"]:
+            return f"制品 {fname!r} 的 download_url 与签名目录不一致"
+
+    return ""
 
 
 def _safe_rel_icon_subpath(raw_path: str) -> Path | None:
@@ -89,124 +544,96 @@ def _safe_rel_icon_subpath(raw_path: str) -> Path | None:
     return Path(*parts)
 
 
-def build_panel(
-    *,
-    catalog_path: Path,
-    output_dir: Path,
-    revocations_path: Path | None = None,
-    verifications_path: Path | None = None,
-    icons_dir: Path | None = None,
-    registry_repo: str = "",
-    site_title: str = "Maizer 插件目录",
-) -> dict[str, Any]:
-    """根据同批次公开目录、撤销清单、校验结果与静态图标生成可部署的静态只读面板。"""
-    catalog_raw = _load_json_file(catalog_path, "catalog.json")
-    if not isinstance(catalog_raw, dict) or not isinstance(catalog_raw.get("plugins"), list):
-        raise PanelBuildError("catalog.json 必须是包含 plugins 数组的对象")
+def _extract_icon_candidate(
+    plugin: dict[str, Any],
+    corroborated_verifications: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[str, str, bool]:
+    """从同批次签名目标或已关联公开验包元数据提取图标候选 `(path, expected_sha256, was_declared)`。"""
+    pid = plugin["plugin_id"]
+    raw_icon = plugin.get("icon")
+    if isinstance(raw_icon, dict):
+        path_str = raw_icon.get("path")
+        sha = raw_icon.get("sha256")
+        if isinstance(path_str, str) and isinstance(sha, str):
+            return path_str, sha, True
 
-    catalog = copy.deepcopy(catalog_raw)
-    if revocations_path is not None:
-        revocations = _load_json_file(revocations_path, "revocations.json")
-        if not isinstance(revocations, dict):
-            raise PanelBuildError("revocations.json 必须是 JSON 对象")
-    else:
-        revocations = {
-            "schema_version": 1,
-            "revision": 0,
-            "updated_at": catalog.get("updated_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "rules": [],
-        }
+    # 从同批次已关联公开验包摘要回退查找（优先最新正式版，其次最新测试版）
+    versions = list(plugin.get("versions") or [])
+    stable = [v for v in versions if v["channel"] == "stable"]
+    prerelease = [v for v in versions if v["channel"] != "stable"]
+    ordered = sorted(stable, key=lambda v: version_sort_key(v["version"]), reverse=True) + sorted(
+        prerelease, key=lambda v: version_sort_key(v["version"]), reverse=True
+    )
+    for ver in ordered:
+        rep = corroborated_verifications.get((pid, ver["version"]))
+        if rep and rep["ok"] and rep["icon"]["eligible"]:
+            icon_meta = rep["icon"]
+            return icon_meta["target_path"], icon_meta["sha256"], True
 
-    public_verifications = _collect_verifications(verifications_path)
+    return "", "", False
+
+
+def _resolve_icons(
+    catalog: dict[str, Any],
+    corroborated_verifications: dict[tuple[str, str], dict[str, Any]],
+    icons_dir: Path | None,
+) -> tuple[dict[str, dict[str, Any] | None], list[tuple[Path, bytes]], list[str], list[str]]:
+    """校验并准备静态 PNG 图标（不写入磁盘，不修改 catalog）。"""
+    plugin_icons: dict[str, dict[str, Any] | None] = {}
+    staged_icons: list[tuple[Path, bytes]] = []
+    fallback_plugins: list[str] = []
     warnings: list[str] = []
-    copied_icons: list[str] = []
-    fallback_placeholder_plugins: list[str] = []
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    assets_out = output_dir / "assets"
-    data_out = output_dir / "data"
-    assets_out.mkdir(parents=True, exist_ok=True)
-    data_out.mkdir(parents=True, exist_ok=True)
-
-    # 复制静态前端资源（index.html、panel.css、panel.js、placeholder-icon.svg）
-    shutil.copy2(PANEL_ASSETS_DIR / "index.html", output_dir / "index.html")
-    for asset_name in ("panel.css", "panel.js", "placeholder-icon.svg"):
-        shutil.copy2(PANEL_ASSETS_DIR / asset_name, assets_out / asset_name)
-
-    # 校验并复制目录引用的静态 PNG 图标；缺少或摘要不匹配时清除图标路径以回退占位图
-    version_count = 0
-    artifact_count = 0
     for plugin in catalog["plugins"]:
-        if not isinstance(plugin, dict):
-            continue
-        pid = str(plugin.get("id") or "")
-        versions = plugin.get("versions") or []
-        if isinstance(versions, list):
-            version_count += len(versions)
-            for ver in versions:
-                if isinstance(ver, dict) and isinstance(ver.get("artifacts"), list):
-                    artifact_count += len(ver["artifacts"])
-
-        icon = plugin.get("icon")
-        icon_path_str = ""
-        expected_sha = ""
-        if isinstance(icon, str):
-            icon_path_str = icon.strip()
-        elif isinstance(icon, dict):
-            icon_path_str = str(icon.get("path") or icon.get("target_path") or "").strip()
-            expected_sha = str(icon.get("sha256") or "").strip().lower()
-
+        pid = plugin["plugin_id"]
+        icon_path_str, expected_sha, was_declared = _extract_icon_candidate(plugin, corroborated_verifications)
         if not icon_path_str:
-            fallback_placeholder_plugins.append(pid)
+            plugin_icons[pid] = None
+            fallback_plugins.append(pid)
+            if was_declared:
+                warnings.append(f"插件 {pid} 的图标元数据缺少路径，已回退占位图")
+            continue
+
+        if not _SHA256_LOWER_RE.fullmatch(expected_sha):
+            plugin_icons[pid] = None
+            fallback_plugins.append(pid)
+            warnings.append(f"插件 {pid} 的图标缺少有效的 64 位 SHA-256 摘要，已回退占位图")
             continue
 
         rel = _safe_rel_icon_subpath(icon_path_str)
-        if rel is None:
+        if rel is None or rel.parts[0] != "icons" or len(rel.parts) < 2:
+            plugin_icons[pid] = None
+            fallback_plugins.append(pid)
             warnings.append(f"插件 {pid} 的图标路径非法 ({icon_path_str!r})，已回退占位图")
-            plugin["icon"] = None
-            fallback_placeholder_plugins.append(pid)
             continue
 
-        # 支持 icons_dir 指向仓库根（含 icons/ 子目录）或直接指向 icons/ 目录
-        src_icon: Path | None = None
-        if icons_dir is not None and icons_dir.is_dir():
-            cand1 = icons_dir / rel
-            cand2 = icons_dir / Path(*rel.parts[1:]) if rel.parts[0] == "icons" and len(rel.parts) > 1 else None
-            if cand1.is_file():
-                src_icon = cand1
-            elif cand2 is not None and cand2.is_file():
-                src_icon = cand2
-
-        if src_icon is None:
+        src_icon = icons_dir.joinpath(*rel.parts[1:]) if icons_dir is not None else None
+        if src_icon is None or src_icon.is_symlink() or not src_icon.is_file():
+            plugin_icons[pid] = None
+            fallback_plugins.append(pid)
             warnings.append(f"插件 {pid} 缺少静态图标文件 ({icon_path_str})，面板将使用占位图")
-            plugin["icon"] = None
-            fallback_placeholder_plugins.append(pid)
             continue
 
         raw_bytes = src_icon.read_bytes()
         try:
             checked = validate_registry_png_icon(src_icon.name, raw_bytes)
         except IconValidationError as exc:
+            plugin_icons[pid] = None
+            fallback_plugins.append(pid)
             warnings.append(f"插件 {pid} 的图标未通过静态 PNG 安全校验 ({exc})，已回退占位图")
-            plugin["icon"] = None
-            fallback_placeholder_plugins.append(pid)
             continue
 
-        if expected_sha and checked["sha256"] != expected_sha:
+        if checked["sha256"] != expected_sha:
+            plugin_icons[pid] = None
+            fallback_plugins.append(pid)
             warnings.append(
-                f"插件 {pid} 的图标 SHA-256 不匹配（实际 {checked['sha256']} != 目录 {expected_sha}），已回退占位图"
+                f"插件 {pid} 的图标 SHA-256 不匹配（实际 {checked['sha256']} != 元数据 {expected_sha}），已回退占位图"
             )
-            plugin["icon"] = None
-            fallback_placeholder_plugins.append(pid)
             continue
 
-        dst_rel = rel if rel.parts[0] == "icons" else Path("icons") / rel
-        dst_path = output_dir / dst_rel
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_path.write_bytes(checked["data"])
-        copied_icons.append(dst_rel.as_posix())
-        plugin["icon"] = {
-            "path": dst_rel.as_posix(),
+        staged_icons.append((rel, checked["data"]))
+        plugin_icons[pid] = {
+            "path": rel.as_posix(),
             "sha256": checked["sha256"],
             "size_bytes": checked["size_bytes"],
             "width": checked["width"],
@@ -214,312 +641,355 @@ def build_panel(
             "eligible": True,
         }
 
-    # 写入同批次静态数据文件与配置
-    effective_repo = (registry_repo or str(catalog.get("registry_repo") or "")).strip()
-    if effective_repo:
-        catalog["registry_repo"] = effective_repo
+    return plugin_icons, staged_icons, fallback_plugins, warnings
 
-    (data_out / "catalog.json").write_text(
-        json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+
+def _build_panel_meta(
+    catalog: dict[str, Any],
+    revocations: dict[str, Any],
+    corroborated_verifications: dict[tuple[str, str], dict[str, Any]],
+    plugin_icons: dict[str, dict[str, Any] | None],
+    *,
+    effective_registry_repo: str,
+    published_at: str,
+) -> dict[str, Any]:
+    """构造面板自身独立元数据（图标、Registry 导航地址与有来源的发布时间/链接）。"""
+    catalog_updated_at = (
+        published_at.strip()
+        or (str(catalog["updated_at"]).strip() if isinstance(catalog.get("updated_at"), str) else "")
     )
-    (data_out / "revocations.json").write_text(
-        json.dumps(revocations, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    revocations_updated_at = (
+        published_at.strip()
+        or (str(revocations["updated_at"]).strip() if isinstance(revocations.get("updated_at"), str) else "")
     )
-    (data_out / "verifications.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "items": public_verifications,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+
+    plugins_meta: dict[str, Any] = {}
+    versions_meta: dict[str, Any] = {}
+
+    for plugin in catalog["plugins"]:
+        pid = plugin["plugin_id"]
+        repo = plugin["repo"]
+        plugins_meta[pid] = {
+            "repo_url": f"https://github.com/{repo}",
+            "icon": plugin_icons.get(pid),
+        }
+        for ver in plugin["versions"]:
+            ver_str = ver["version"]
+            key = f"{pid}@{ver_str}"
+            rep = corroborated_verifications.get((pid, ver_str))
+            rep_rel = (rep.get("release") or {}) if rep else {}
+
+            ver_published_at = (
+                str(ver["published_at"]).strip() if isinstance(ver.get("published_at"), str) else ""
+            )
+            approval_pr_url = _safe_http_url(ver.get("approval_pr_url")) or _safe_http_url(
+                rep_rel.get("approval_pr_url")
+            )
+            actions_run_url = _safe_http_url(ver.get("actions_run_url")) or _safe_http_url(
+                rep_rel.get("actions_run_url")
+            )
+            versions_meta[key] = {
+                "release_url": f"https://github.com/{repo}/releases/tag/v{ver_str}",
+                "published_at": ver_published_at,
+                "approval_pr_url": approval_pr_url,
+                "actions_run_url": actions_run_url,
+            }
+
+    return {
+        "schema_version": 1,
+        "registry_repo": effective_registry_repo,
+        "catalog_updated_at": catalog_updated_at,
+        "revocations_updated_at": revocations_updated_at,
+        "plugins": plugins_meta,
+        "versions": versions_meta,
+    }
+
+
+def _digest_pair(data: bytes) -> dict[str, Any]:
+    return {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha512": hashlib.sha512(data).hexdigest(),
+        "size": len(data),
+    }
+
+
+def build_panel(
+    *,
+    catalog_path: Path,
+    revocations_path: Path,
+    output_dir: Path,
+    verifications_path: Path | None = None,
+    icons_dir: Path | None = None,
+    registry_repo: str = "",
+    site_title: str = "Lumichera 插件目录",
+    published_at: str = "",
+) -> dict[str, Any]:
+    """根据同批次签名逻辑目标、公开校验结果与静态图标生成可部署的静态只读面板。
+
+    所有结构、语义、冲突与关联校验均在写入任何产物之前完成；
+    ``data/catalog.json`` 与 ``data/revocations.json`` 原样复制原始字节。
+    """
+    if revocations_path is None:
+        raise PanelBuildError("必须提供同批次签名撤销清单 revocations.json")
+
+    # 1. 读取并严格校验两份签名逻辑目标（绝不修改原始字节）
+    catalog_bytes, catalog = _read_raw_json(catalog_path, "catalog.json")
+    revocations_bytes, revocations = _read_raw_json(revocations_path, "revocations.json")
+
+    cat_stats = validate_signed_catalog(catalog)
+    rev_stats = validate_signed_revocations(revocations)
+
+    # 2. 校验并关联同批次公开验包结果
+    corroborated_verifications, ver_warnings, unmatched_ver_count = _correlate_verifications(
+        verifications_path, catalog
     )
+
+    # 3. 校验并准备同批次关联的静态 PNG 图标
+    plugin_icons, staged_icons, fallback_placeholder_plugins, icon_warnings = _resolve_icons(
+        catalog, corroborated_verifications, icons_dir
+    )
+
+    # 4. 校验 Registry 导航仓库地址
+    effective_repo = ""
+    raw_repo_url = registry_repo.strip()
+    if raw_repo_url:
+        effective_repo = _safe_http_url(raw_repo_url)
+        if not effective_repo:
+            raise PanelBuildError(f"registry_repo 必须是合法的 http:// 或 https:// 地址: {raw_repo_url!r}")
+
+    # 5. 准备面板独立数据与批次完整性摘要（尚未落盘）
+    ordered_verifications = [
+        corroborated_verifications[k] for k in sorted(corroborated_verifications.keys())
+    ]
+    verifications_doc = {
+        "schema_version": 1,
+        "catalog_revision": cat_stats["revision"],
+        "items": ordered_verifications,
+    }
+    verifications_bytes = (
+        json.dumps(verifications_doc, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+
+    panel_meta = _build_panel_meta(
+        catalog,
+        revocations,
+        corroborated_verifications,
+        plugin_icons,
+        effective_registry_repo=effective_repo,
+        published_at=published_at,
+    )
+    panel_meta_bytes = (
+        json.dumps(panel_meta, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+
+    cat_digests = _digest_pair(catalog_bytes)
+    rev_digests = _digest_pair(revocations_bytes)
+    ver_digests = _digest_pair(verifications_bytes)
+    meta_digests = _digest_pair(panel_meta_bytes)
 
     panel_config = {
+        "schema_version": 1,
         "site_title": site_title,
         "registry_repo": effective_repo,
         "catalog_url": "./data/catalog.json",
         "revocations_url": "./data/revocations.json",
         "verifications_url": "./data/verifications.json",
+        "panel_meta_url": "./data/panel-meta.json",
         "icons_base_url": "./",
+        "integrity": {
+            "catalog": cat_digests,
+            "revocations": rev_digests,
+            "verifications": {"sha256": ver_digests["sha256"], "size": ver_digests["size"]},
+            "panel_meta": {"sha256": meta_digests["sha256"], "size": meta_digests["size"]},
+        },
     }
-    (output_dir / "panel-config.json").write_text(
-        json.dumps(panel_config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    panel_config_bytes = (
+        json.dumps(panel_config, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
 
-    # GitHub Pages 禁用 Jekyll 以确保下划线/静态资源原样分发
+    # 6. 所有校验通过后再写出可部署产物
+    output_dir.mkdir(parents=True, exist_ok=True)
+    assets_out = output_dir / "assets"
+    data_out = output_dir / "data"
+    assets_out.mkdir(parents=True, exist_ok=True)
+    data_out.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(PANEL_ASSETS_DIR / "index.html", output_dir / "index.html")
+    for asset_name in ("panel.css", "panel.js", "placeholder-icon.svg"):
+        shutil.copy2(PANEL_ASSETS_DIR / asset_name, assets_out / asset_name)
+
+    icons_out = output_dir / "icons"
+    if icons_out.exists():
+        shutil.rmtree(icons_out)
+
+    copied_icons: list[str] = []
+    for dst_rel, png_bytes in staged_icons:
+        dst_path = output_dir / dst_rel
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        dst_path.write_bytes(png_bytes)
+        copied_icons.append(dst_rel.as_posix())
+
+    (data_out / "catalog.json").write_bytes(catalog_bytes)
+    (data_out / "revocations.json").write_bytes(revocations_bytes)
+    (data_out / "verifications.json").write_bytes(verifications_bytes)
+    (data_out / "panel-meta.json").write_bytes(panel_meta_bytes)
+    (output_dir / "panel-config.json").write_bytes(panel_config_bytes)
     (output_dir / ".nojekyll").write_text("", encoding="utf-8")
 
-    rules = revocations.get("rules") or revocations.get("revocations") or []
-    active_revocations = sum(
-        1 for r in rules if isinstance(r, dict) and str(r.get("status") or "active").lower() != "lifted"
-    )
-
+    warnings = ver_warnings + icon_warnings
     return {
         "ok": True,
         "output_dir": str(output_dir),
-        "plugin_count": len(catalog["plugins"]),
-        "version_count": version_count,
-        "artifact_count": artifact_count,
-        "verification_count": len(public_verifications),
-        "active_revocation_count": active_revocations,
+        "catalog_revision": cat_stats["revision"],
+        "revocations_revision": rev_stats["revision"],
+        "catalog_sha512": cat_digests["sha512"],
+        "revocations_sha512": rev_digests["sha512"],
+        "plugin_count": cat_stats["plugin_count"],
+        "version_count": cat_stats["version_count"],
+        "artifact_count": cat_stats["artifact_count"],
+        "verification_count": len(ordered_verifications),
+        "unmatched_verification_count": unmatched_ver_count,
+        "active_revocation_count": rev_stats["active_revocation_count"],
+        "released_revocation_count": rev_stats["released_revocation_count"],
         "copied_icons": copied_icons,
         "fallback_placeholder_plugins": fallback_placeholder_plugins,
         "warnings": warnings,
     }
 
 
-def make_minimal_valid_png(width: int = 64, height: int = 64) -> bytes:
-    """生成带合法 IHDR/IDAT/IEND 的最小合规 PNG（用于测试与示例快照）。"""
-    sig = b"\x89PNG\r\n\x1a\n"
-
-    def _chunk(ctype: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    raw_scanlines = b"".join(b"\x00" + b"\x25\x57\xd6" * width for _ in range(height))
-    idat = zlib.compress(raw_scanlines)
-    return sig + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+def _read_regular_file(path: Path, label: str) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise PanelBuildError(f"缺少静态面板文件: {label}")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise PanelBuildError(f"读取静态面板文件失败 ({label}): {exc}") from exc
 
 
-def build_sample_panel(
+def verify_panel_output(
+    panel_dir: Path,
     *,
-    output_dir: Path,
-    registry_repo: str = "https://github.com/maizer/maizer-plugin-registry",
-    site_title: str = "Maizer 插件目录（示例快照）",
+    expected_catalog_bytes: bytes | None = None,
+    expected_revocations_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """生成一份包含正式版、测试版、撤销规则、合规 PNG 图标与占位图回退的示例静态只读面板。"""
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    sample_png = make_minimal_valid_png(96, 96)
-    sample_png_sha = hashlib.sha256(sample_png).hexdigest()
+    """核对静态面板产物的完整性、批内摘要、签名目标契约与合规图标文件。"""
+    if panel_dir.is_symlink() or not panel_dir.is_dir():
+        raise PanelBuildError(f"静态面板目录不存在: {panel_dir}")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        snap = Path(tmp)
-        icons_dir = snap / "icons"
-        (icons_dir / "face-detect-core").mkdir(parents=True, exist_ok=True)
-        (icons_dir / "face-detect-core" / f"{sample_png_sha}.png").write_bytes(sample_png)
+    required_files = (
+        "index.html",
+        "panel-config.json",
+        "assets/panel.css",
+        "assets/panel.js",
+        "assets/placeholder-icon.svg",
+        "data/catalog.json",
+        "data/revocations.json",
+        "data/verifications.json",
+        "data/panel-meta.json",
+    )
+    raw_files: dict[str, bytes] = {}
+    for rel in required_files:
+        raw_files[rel] = _read_regular_file(panel_dir / rel, rel)
 
-        catalog = {
-            "schema_version": 1,
-            "revision": 1,
-            "updated_at": now_iso,
-            "registry_repo": registry_repo,
-            "plugins": [
-                {
-                    "id": "face-detect-core",
-                    "name": "人脸识别核心",
-                    "type": "FaceDetect",
-                    "mode": "managed",
-                    "description": "官方受信任托管进程示例，提供人脸检测与特征提取能力。",
-                    "author": "Maizer",
-                    "homepage": "https://github.com/maizer/face-detect-core",
-                    "repository": "https://github.com/maizer/face-detect-core",
-                    "icon": {
-                        "path": f"icons/face-detect-core/{sample_png_sha}.png",
-                        "sha256": sample_png_sha,
-                    },
-                    "versions": [
-                        {
-                            "version": "1.2.0",
-                            "channel": "stable",
-                            "prerelease": False,
-                            "published_at": now_iso,
-                            "protocol_version": "1",
-                            "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
-                            "release_id": 10001,
-                            "release_url": "https://github.com/maizer/face-detect-core/releases/tag/v1.2.0",
-                            "approval_pr_url": f"{registry_repo.rstrip('/')}/pull/1",
-                            "actions_run_url": f"{registry_repo.rstrip('/')}/actions",
-                            "artifacts": [
-                                {
-                                    "file": "face-detect-core-1.2.0-windows-amd64.zip",
-                                    "os": "windows",
-                                    "arch": "amd64",
-                                    "min_nas_version": "1.4.0",
-                                    "max_nas_version": "",
-                                    "file_size": 15728640,
-                                    "sha256": "1" * 64,
-                                    "asset_id": 20001,
-                                    "download_url": "https://github.com/maizer/face-detect-core/releases/download/v1.2.0/face-detect-core-1.2.0-windows-amd64.zip",
-                                },
-                                {
-                                    "file": "face-detect-core-1.2.0-linux-amd64.zip",
-                                    "os": "linux",
-                                    "arch": "amd64",
-                                    "min_nas_version": "1.4.0",
-                                    "max_nas_version": "",
-                                    "file_size": 14680064,
-                                    "sha256": "2" * 64,
-                                    "asset_id": 20002,
-                                    "download_url": "https://github.com/maizer/face-detect-core/releases/download/v1.2.0/face-detect-core-1.2.0-linux-amd64.zip",
-                                },
-                            ],
-                        },
-                        {
-                            "version": "1.3.0-beta.1",
-                            "channel": "prerelease",
-                            "prerelease": True,
-                            "published_at": now_iso,
-                            "protocol_version": "1",
-                            "commit_sha": "f9e8d7c6b5a4938271605f4e3d2c1b0a98765432",
-                            "release_id": 10002,
-                            "release_url": "https://github.com/maizer/face-detect-core/releases/tag/v1.3.0-beta.1",
-                            "approval_pr_url": f"{registry_repo.rstrip('/')}/pull/2",
-                            "actions_run_url": f"{registry_repo.rstrip('/')}/actions",
-                            "artifacts": [
-                                {
-                                    "file": "face-detect-core-1.3.0-beta.1-windows-amd64.zip",
-                                    "os": "windows",
-                                    "arch": "amd64",
-                                    "min_nas_version": "1.5.0",
-                                    "max_nas_version": "",
-                                    "file_size": 16252928,
-                                    "sha256": "3" * 64,
-                                    "asset_id": 20003,
-                                    "download_url": "https://github.com/maizer/face-detect-core/releases/download/v1.3.0-beta.1/face-detect-core-1.3.0-beta.1-windows-amd64.zip",
-                                }
-                            ],
-                        },
-                    ],
-                },
-                {
-                    "id": "geo-reverse-service",
-                    "name": "逆地理编码服务",
-                    "type": "GeoDetect",
-                    "mode": "external",
-                    "description": "独立部署的外部逆地理编码服务登记包（未提供 PNG 图标，展示默认占位图）。",
-                    "author": "Maizer",
-                    "homepage": "https://github.com/maizer/geo-reverse-service",
-                    "repository": "https://github.com/maizer/geo-reverse-service",
-                    "icon": None,
-                    "versions": [
-                        {
-                            "version": "1.0.0",
-                            "channel": "stable",
-                            "prerelease": False,
-                            "published_at": now_iso,
-                            "protocol_version": "1",
-                            "commit_sha": "0123456789abcdef0123456789abcdef01234567",
-                            "release_id": 10003,
-                            "release_url": "https://github.com/maizer/geo-reverse-service/releases/tag/v1.0.0",
-                            "approval_pr_url": f"{registry_repo.rstrip('/')}/pull/3",
-                            "actions_run_url": f"{registry_repo.rstrip('/')}/actions",
-                            "artifacts": [
-                                {
-                                    "file": "geo-reverse-service-1.0.0-any-any.zip",
-                                    "os": "any",
-                                    "arch": "any",
-                                    "min_nas_version": "",
-                                    "max_nas_version": "",
-                                    "file_size": 8192,
-                                    "sha256": "4" * 64,
-                                    "asset_id": 20004,
-                                    "download_url": "https://github.com/maizer/geo-reverse-service/releases/download/v1.0.0/geo-reverse-service-1.0.0-any-any.zip",
-                                }
-                            ],
-                        }
-                    ],
-                },
-            ],
+    try:
+        panel_config = json.loads(raw_files["panel-config.json"].decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PanelBuildError(f"解析 panel-config.json 失败: {exc}") from exc
+    if not isinstance(panel_config, dict) or panel_config.get("schema_version") != 1:
+        raise PanelBuildError("panel-config.json 的 schema_version 无效")
+
+    integrity = panel_config.get("integrity")
+    if not isinstance(integrity, dict):
+        raise PanelBuildError("panel-config.json 缺少 integrity 字段")
+
+    data_key_map = (
+        ("catalog", "data/catalog.json", True),
+        ("revocations", "data/revocations.json", True),
+        ("verifications", "data/verifications.json", False),
+        ("panel_meta", "data/panel-meta.json", False),
+    )
+    digests_by_key: dict[str, dict[str, Any]] = {}
+    for key, rel, require_sha512 in data_key_map:
+        entry = integrity.get(key)
+        if not isinstance(entry, dict):
+            raise PanelBuildError(f"panel-config.json 的 integrity 缺少 {key}")
+        raw = raw_files[rel]
+        expected_size = entry.get("size")
+        if not _is_strict_int(expected_size) or expected_size != len(raw):
+            raise PanelBuildError(
+                f"{rel} 字节长度与 panel-config.json 不符（实际 {len(raw)} != 预期 {expected_size!r}）"
+            )
+        actual_sha256 = hashlib.sha256(raw).hexdigest()
+        if entry.get("sha256") != actual_sha256:
+            raise PanelBuildError(f"{rel} 的 SHA-256 与 panel-config.json 不符")
+        actual_sha512 = hashlib.sha512(raw).hexdigest()
+        if require_sha512 and entry.get("sha512") != actual_sha512:
+            raise PanelBuildError(f"{rel} 的 SHA-512 与 panel-config.json 不符")
+        digests_by_key[key] = {
+            "size": len(raw),
+            "sha256": actual_sha256,
+            "sha512": actual_sha512,
         }
 
-        revocations = {
-            "schema_version": 1,
-            "revision": 1,
-            "updated_at": now_iso,
-            "rules": [
-                {
-                    "rule_id": "REV-SAMPLE-001",
-                    "plugin_id": "face-detect-core",
-                    "scope": "version",
-                    "version": "1.3.0-beta.1",
-                    "artifact_sha256": "",
-                    "reason": "示例撤销规则：演示测试版撤销后的面板提示与阻断状态。",
-                    "status": "active",
-                    "created_at": now_iso,
-                }
-            ],
-        }
+    catalog_bytes = raw_files["data/catalog.json"]
+    revocations_bytes = raw_files["data/revocations.json"]
+    if expected_catalog_bytes is not None and catalog_bytes != expected_catalog_bytes:
+        raise PanelBuildError("panel data/catalog.json 与同批次签名目标字节不一致")
+    if expected_revocations_bytes is not None and revocations_bytes != expected_revocations_bytes:
+        raise PanelBuildError("panel data/revocations.json 与同批次签名目标字节不一致")
 
-        verifications = [
-            {
-                "schema_version": 1,
-                "rule_version": "v2",
-                "ok": True,
-                "checked_at": now_iso,
-                "plugin_id": "face-detect-core",
-                "version": "1.2.0",
-                "channel": "stable",
-                "prerelease": False,
-                "type": "FaceDetect",
-                "mode": "managed",
-                "name": "人脸识别核心",
-                "protocol_version": "1",
-                "icon": {
-                    "present": True,
-                    "eligible": True,
-                    "ext": "png",
-                    "sha256": sample_png_sha,
-                    "size_bytes": len(sample_png),
-                    "width": 96,
-                    "height": 96,
-                    "target_path": f"icons/face-detect-core/{sample_png_sha}.png",
-                },
-                "artifacts": [
-                    {
-                        "file": "face-detect-core-1.2.0-windows-amd64.zip",
-                        "os": "windows",
-                        "arch": "amd64",
-                        "min_nas_version": "1.4.0",
-                        "max_nas_version": "",
-                        "file_size": 15728640,
-                        "sha256": "1" * 64,
-                        "package_root": "",
-                        "entry_count": 12,
-                        "uncompressed_bytes": 32505856,
-                        "command_exact_match": True,
-                        "command_has_unix_exec_bit": None,
-                        "ok": True,
-                    },
-                    {
-                        "file": "face-detect-core-1.2.0-linux-amd64.zip",
-                        "os": "linux",
-                        "arch": "amd64",
-                        "min_nas_version": "1.4.0",
-                        "max_nas_version": "",
-                        "file_size": 14680064,
-                        "sha256": "2" * 64,
-                        "package_root": "",
-                        "entry_count": 12,
-                        "uncompressed_bytes": 30408704,
-                        "command_exact_match": True,
-                        "command_has_unix_exec_bit": True,
-                        "ok": True,
-                    },
-                ],
-                "errors": [],
-                "warnings": [],
-            }
-        ]
+    try:
+        catalog_doc = json.loads(catalog_bytes.decode("utf-8-sig"))
+        revocations_doc = json.loads(revocations_bytes.decode("utf-8-sig"))
+        verifications_doc = json.loads(raw_files["data/verifications.json"].decode("utf-8-sig"))
+        panel_meta_doc = json.loads(raw_files["data/panel-meta.json"].decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PanelBuildError(f"解析静态面板数据 JSON 失败: {exc}") from exc
 
-        catalog_path = snap / "catalog.json"
-        rev_path = snap / "revocations.json"
-        ver_path = snap / "verifications.json"
-        catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
-        rev_path.write_text(json.dumps(revocations, ensure_ascii=False, indent=2), encoding="utf-8")
-        ver_path.write_text(json.dumps(verifications, ensure_ascii=False, indent=2), encoding="utf-8")
+    cat_stats = validate_signed_catalog(catalog_doc)
+    rev_stats = validate_signed_revocations(revocations_doc)
 
-        return build_panel(
-            catalog_path=catalog_path,
-            output_dir=output_dir,
-            revocations_path=rev_path,
-            verifications_path=ver_path,
-            icons_dir=icons_dir,
-            registry_repo=registry_repo,
-            site_title=site_title,
-        )
+    if (
+        not isinstance(verifications_doc, dict)
+        or verifications_doc.get("schema_version") != 1
+        or verifications_doc.get("catalog_revision") != cat_stats["revision"]
+        or not isinstance(verifications_doc.get("items"), list)
+    ):
+        raise PanelBuildError("data/verifications.json 格式或目录修订号无效")
+
+    if not isinstance(panel_meta_doc, dict) or panel_meta_doc.get("schema_version") != 1:
+        raise PanelBuildError("data/panel-meta.json 格式无效")
+    plugins_meta = panel_meta_doc.get("plugins")
+    if not isinstance(plugins_meta, dict):
+        raise PanelBuildError("data/panel-meta.json 缺少 plugins 映射")
+
+    for pid, meta_entry in plugins_meta.items():
+        if not isinstance(meta_entry, dict):
+            raise PanelBuildError(f"panel-meta.json 的插件条目 {pid!r} 无效")
+        icon_info = meta_entry.get("icon")
+        if not isinstance(icon_info, dict) or icon_info.get("eligible") is not True:
+            continue
+        rel_icon = _safe_rel_icon_subpath(str(icon_info.get("path") or ""))
+        if rel_icon is None or rel_icon.parts[0] != "icons" or len(rel_icon.parts) < 2:
+            raise PanelBuildError(f"插件 {pid} 的图标路径无效: {icon_info.get('path')!r}")
+        icon_bytes = _read_regular_file(panel_dir / rel_icon, rel_icon.as_posix())
+        try:
+            checked = validate_registry_png_icon(rel_icon.name, icon_bytes)
+        except IconValidationError as exc:
+            raise PanelBuildError(f"插件 {pid} 的静态图标校验失败: {exc}") from exc
+        if checked["sha256"] != icon_info.get("sha256") or checked["size_bytes"] != icon_info.get("size_bytes"):
+            raise PanelBuildError(f"插件 {pid} 的静态图标摘要或大小与 panel-meta.json 不符")
+
+    return {
+        "catalog_revision": cat_stats["revision"],
+        "revocations_revision": rev_stats["revision"],
+        "catalog_sha256": digests_by_key["catalog"]["sha256"],
+        "catalog_sha512": digests_by_key["catalog"]["sha512"],
+        "catalog_size": digests_by_key["catalog"]["size"],
+        "revocations_sha256": digests_by_key["revocations"]["sha256"],
+        "revocations_sha512": digests_by_key["revocations"]["sha512"],
+        "revocations_size": digests_by_key["revocations"]["size"],
+        "plugin_count": cat_stats["plugin_count"],
+        "active_revocation_count": rev_stats["active_revocation_count"],
+        "released_revocation_count": rev_stats["released_revocation_count"],
+    }

@@ -263,6 +263,3 @@ def validate_registry_png_icon(
         "height": height,
         "data": payload,
     }
-
-
-_validate_icon_bytes = validate_icon_bytes

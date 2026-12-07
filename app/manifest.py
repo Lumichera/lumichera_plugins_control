@@ -7,7 +7,7 @@
 - name 非空且 UTF-8 编码 ≤32 字节；version 必填非空
 - mode 为 managed 或 external：
   - managed 强制 runtime.env_type ∈ {binary, venv, system} 与 runtime.command 非空；
-    args 禁止 --nas-url；拒绝 source=download && required=true 的模型
+    args 禁止 --service-url；拒绝 source=download && required=true 的模型
   - external 禁止声明 runtime.env_type，无 runtime 时不注入托管默认配置
 - 完整保留 compatibility、models、runtime.required_files、runtime.check_args 及顶层未知扩展字段
 - 静态包检查覆盖全包路径/symlink/重名/真实解压总量/单层根/资源/权限/bundled 模型/图标安全；
@@ -27,9 +27,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO
 
 from app.config import (
-    ALL_EXPAND_TYPES,
     EXPAND_ARCHIVE_MAX_FILES,
-    EXPAND_DEFAULT_PROTOCOL_VERSION,
     EXPAND_ENV_TYPES,
     EXPAND_KIND,
     EXPAND_MODEL_SOURCES,
@@ -37,6 +35,7 @@ from app.config import (
     EXPAND_NAME_MAX_BYTES,
     EXPAND_PACKAGE_MAX_BYTES,
     EXPAND_SCHEMA_VERSION,
+    EXPAND_SUPPORTED_PROTOCOL_VERSION,
     ICON_MAX_BYTES,
     PUBLISHABLE_EXPAND_TYPES,
 )
@@ -76,6 +75,15 @@ _KNOWN_TOP_KEYS = frozenset(
         "health",
         "runtime",
         "models",
+    }
+)
+
+_KNOWN_COMPAT_KEYS = frozenset(
+    {
+        "os",
+        "arch",
+        "min_service_version",
+        "max_service_version",
     }
 )
 
@@ -225,15 +233,22 @@ def _validate_compatibility(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ManifestValidationError("compatibility 必须是对象")
 
+    unknown_keys = sorted(key for key in raw if key not in _KNOWN_COMPAT_KEYS)
+    if unknown_keys:
+        joined = ", ".join(repr(k) for k in unknown_keys)
+        raise ManifestValidationError(
+            f"compatibility 包含不支持的字段 {joined}（仅允许 os、arch、min_service_version、max_service_version）"
+        )
+
     os_list = _validate_platform_list(raw.get("os"), "compatibility.os")
     arch_list = _validate_platform_list(raw.get("arch"), "compatibility.arch")
 
-    raw_min = raw.get("min_nas_version", "")
-    raw_max = raw.get("max_nas_version", "")
+    raw_min = raw.get("min_service_version", "")
+    raw_max = raw.get("max_service_version", "")
     if raw_min is not None and not isinstance(raw_min, str):
-        raise ManifestValidationError("compatibility.min_nas_version 必须是字符串")
+        raise ManifestValidationError("compatibility.min_service_version 必须是字符串")
     if raw_max is not None and not isinstance(raw_max, str):
-        raise ManifestValidationError("compatibility.max_nas_version 必须是字符串")
+        raise ManifestValidationError("compatibility.max_service_version 必须是字符串")
     try:
         min_ver, max_ver = validate_version_range(raw_min or "", raw_max or "")
     except ValueError as exc:
@@ -245,9 +260,9 @@ def _validate_compatibility(raw: Any) -> dict[str, Any]:
     if arch_list:
         result["arch"] = arch_list
     if min_ver:
-        result["min_nas_version"] = min_ver
+        result["min_service_version"] = min_ver
     if max_ver:
-        result["max_nas_version"] = max_ver
+        result["max_service_version"] = max_ver
     return result
 
 
@@ -317,9 +332,9 @@ def _validate_runtime(raw: Any, mode: str) -> dict[str, Any] | None:
     if mode == "managed":
         for arg in args:
             low = arg.strip().lower()
-            if low == "--nas-url" or low.startswith("--nas-url="):
+            if low == "--service-url" or low.startswith("--service-url="):
                 raise ManifestValidationError(
-                    "managed 扩展禁止在 runtime.args 中传入 --nas-url（托管模式禁止反向注册，以免与 Supervisor 冲突）"
+                    "managed 扩展禁止在 runtime.args 中传入 --service-url（托管模式禁止反向注册，以免与 Supervisor 冲突）"
                 )
 
     raw_workdir = raw.get("workdir", "")
@@ -516,7 +531,7 @@ def _optional_str(raw: dict[str, Any], key: str) -> str:
     return value.strip()
 
 
-def validate_manifest(raw: Any, *, allow_legacy_types: bool = False) -> dict[str, Any]:
+def validate_manifest(raw: Any) -> dict[str, Any]:
     """校验并返回规范化的 manifest 字典（完整保留新契约字段与未知顶层扩展字段）。"""
     if not isinstance(raw, dict):
         raise ManifestValidationError("manifest.json 根节点必须是 JSON 对象")
@@ -534,14 +549,13 @@ def validate_manifest(raw: Any, *, allow_legacy_types: bool = False) -> dict[str
         raise ManifestValidationError(f"kind 必须固定为 '{EXPAND_KIND}'")
 
     expand_type = _optional_str(raw, "type")
-    allowed_types = ALL_EXPAND_TYPES if allow_legacy_types else PUBLISHABLE_EXPAND_TYPES
-    if expand_type not in allowed_types:
+    if expand_type not in PUBLISHABLE_EXPAND_TYPES:
         if expand_type == "Backup":
             raise ManifestValidationError(
                 "type='Backup' 已收回主程序进程内实现，禁止用于新扩展包或新发布"
             )
         raise ManifestValidationError(
-            f"type 无效: '{expand_type}'，可选: {', '.join(allowed_types)}"
+            f"type 无效: '{expand_type}'，可选: {', '.join(PUBLISHABLE_EXPAND_TYPES)}"
         )
 
     name = _optional_str(raw, "name")
@@ -565,7 +579,20 @@ def validate_manifest(raw: Any, *, allow_legacy_types: bool = False) -> dict[str
         raise ManifestValidationError("icon 必须指向包内文件路径")
     icon = _normalize_rel_path(raw_icon, allow_dot=False, field_name="icon") if raw_icon else ""
 
-    protocol_version = _optional_str(raw, "protocol_version") or EXPAND_DEFAULT_PROTOCOL_VERSION
+    raw_protocol_version = raw.get("protocol_version")
+    if raw_protocol_version is not None and not isinstance(raw_protocol_version, str):
+        raise ManifestValidationError("protocol_version 必须是字符串")
+    # Match Go's strings.TrimSpace, which uses Unicode White_Space.
+    protocol_version = (raw_protocol_version or "").strip(
+        " \t\n\v\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+        "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+    )
+    if not protocol_version:
+        raise ManifestValidationError("protocol_version 必须显式声明为非空字符串")
+    if protocol_version != EXPAND_SUPPORTED_PROTOCOL_VERSION:
+        raise ManifestValidationError(
+            f"不支持的 protocol_version {protocol_version!r}，当前仅支持 {EXPAND_SUPPORTED_PROTOCOL_VERSION!r}"
+        )
 
     mode = _optional_str(raw, "mode")
     if mode not in EXPAND_MODES:
@@ -607,7 +634,7 @@ def validate_manifest(raw: Any, *, allow_legacy_types: bool = False) -> dict[str
     return out
 
 
-def parse_manifest_json(text: str, *, allow_legacy_types: bool = False) -> dict[str, Any]:
+def parse_manifest_json(text: str) -> dict[str, Any]:
     """解析 JSON 文本并按契约校验。"""
     if not text or not text.strip():
         raise ManifestValidationError("manifest JSON 不能为空")
@@ -617,17 +644,7 @@ def parse_manifest_json(text: str, *, allow_legacy_types: bool = False) -> dict[
         raise ManifestValidationError(
             f"manifest JSON 格式错误: {exc.msg}（第 {exc.lineno} 行）"
         ) from exc
-    return validate_manifest(data, allow_legacy_types=allow_legacy_types)
-
-
-def dump_manifest_json(manifest: dict[str, Any]) -> str:
-    """序列化为紧凑规范 JSON（用于入库存储）。"""
-    return json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
-
-
-def pretty_manifest_json(manifest: dict[str, Any]) -> str:
-    """序列化为格式化 JSON（用于后台展示）。"""
-    return json.dumps(manifest, ensure_ascii=False, indent=2)
+    return validate_manifest(data)
 
 
 def default_manifest(
@@ -640,7 +657,7 @@ def default_manifest(
     homepage: str = "",
     description: str = "",
     icon: str = "",
-    protocol_version: str = EXPAND_DEFAULT_PROTOCOL_VERSION,
+    protocol_version: str = EXPAND_SUPPORTED_PROTOCOL_VERSION,
     mode: str = "managed",
     env_type: str = "binary",
     command: str = "bin/worker.exe",
@@ -665,7 +682,7 @@ def default_manifest(
         "homepage": homepage,
         "description": description,
         "icon": icon,
-        "protocol_version": protocol_version or EXPAND_DEFAULT_PROTOCOL_VERSION,
+        "protocol_version": protocol_version or EXPAND_SUPPORTED_PROTOCOL_VERSION,
         "mode": mode,
     }
     if compatibility is not None:
@@ -675,7 +692,7 @@ def default_manifest(
         doc["compatibility"] = {
             "os": ["windows"],
             "arch": ["amd64"],
-            "min_nas_version": "1.4.0",
+            "min_service_version": "1.4.0",
         }
     doc["health"] = {
         "path": DEFAULT_HEALTH_PATH,
@@ -1066,12 +1083,12 @@ def inspect_expand_zip(
                     )
             elif env_type == "system":
                 warnings.append(
-                    f"runtime.env_type=system 的裸命令 '{command}' 仅在目标宿主 PATH 解析，商店静态检查无法验证宿主机环境。"
+                    f"runtime.env_type=system 的裸命令 '{command}' 仅在目标宿主 PATH 解析，静态检查无法验证宿主机环境。"
                 )
 
             if runtime.get("check_args"):
                 warnings.append(
-                    "商店仅执行静态检查，不会运行 runtime.check_args；5 秒自检与进程树隔离由主程序在目标宿主完成。"
+                    "验包工具仅执行静态检查，不会运行 runtime.check_args；5 秒自检与进程树隔离由 lumichera_service 在安装预检阶段完成。"
                 )
 
         # 校验 bundled 模型（无论 required 真假，只要打包存在就必须满足大小与 SHA256）

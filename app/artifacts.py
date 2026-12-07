@@ -1,41 +1,157 @@
-"""扩展制品纯校验层：平台组合、Manifest 一致性、同档闭区间交叠检测（无数据库与旧后台密钥依赖）。"""
+"""扩展制品纯校验层：平台组合、GitHub Release 地址、Manifest 一致性、同档闭区间交叠检测。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from app.config import EXPAND_PACKAGE_MAX_BYTES, PUBLISHABLE_EXPAND_TYPES
 from app.manifest import ManifestValidationError, is_valid_sha256_hex, validate_manifest
 from app.semver import (
-    intersect_ranges,
     normalize_platform_token,
+    parse_release_version,
     range_is_subset,
     ranges_overlap,
     validate_version_range,
 )
+
+_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_GITHUB_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
 
 class ArtifactValidationError(ValueError):
     """制品元数据、平台组合、兼容区间或 Manifest 一致性不符合发布要求。"""
 
 
-def validate_download_url(raw: str | None, *, require_https: bool = False) -> str:
+def validate_github_repo(raw: Any, *, error_cls: type[ValueError] = ArtifactValidationError) -> str:
+    """校验 GitHub 仓库标识（owner/repo），拒绝 URL 前缀、空白或非法片段。"""
+    if not isinstance(raw, str) or not raw:
+        raise error_cls("repo 必须是非空字符串（格式 owner/repo）")
+    if raw != raw.strip():
+        raise error_cls(f"repo 不能包含首尾空白: {raw!r}")
+    parts = raw.split("/")
+    if len(parts) != 2:
+        raise error_cls(f"repo 必须采用 owner/repo 格式: {raw!r}")
+    owner, name = parts
+    if not _GITHUB_OWNER_RE.fullmatch(owner):
+        raise error_cls(f"repo 所有者标识无效: {raw!r}")
+    if not _GITHUB_REPO_NAME_RE.fullmatch(name) or name in {".", ".."} or ".." in name:
+        raise error_cls(f"repo 仓库名无效: {raw!r}")
+    return raw
+
+
+def validate_service_version_bounds(
+    source: dict[str, Any],
+    *,
+    field_prefix: str = "",
+    require_keys: bool = False,
+    allow_null: bool = False,
+    strict_release_semver: bool = False,
+    error_cls: type[ValueError] = ArtifactValidationError,
+) -> tuple[str, str]:
+    """按现行契约校验 (min_service_version, max_service_version) 闭区间边界，不接受旧键别名。"""
+    if not isinstance(source, dict):
+        label = field_prefix or "版本边界对象"
+        raise error_cls(f"{label} 必须是 JSON 对象")
+
+    vals: list[str] = []
+    for key in ("min_service_version", "max_service_version"):
+        full_name = f"{field_prefix}.{key}" if field_prefix else key
+        has_key = key in source
+        raw_val = source.get(key)
+
+        if not has_key:
+            if require_keys:
+                raise error_cls(f"缺少必填字段 {full_name}")
+            vals.append("")
+            continue
+
+        if raw_val is None:
+            if not allow_null:
+                raise error_cls(f"{full_name} 必须是字符串（无界请省略或填写空字符串）")
+            vals.append("")
+            continue
+
+        if not isinstance(raw_val, str):
+            raise error_cls(f"{full_name} 必须是字符串")
+
+        if raw_val == "":
+            vals.append("")
+            continue
+
+        if raw_val != raw_val.strip():
+            raise error_cls(f"{full_name} 不能包含首尾空白: {raw_val!r}")
+
+        if strict_release_semver:
+            try:
+                parse_release_version(raw_val)
+            except ValueError as exc:
+                raise error_cls(f"{full_name} 无效: {exc}") from exc
+        vals.append(raw_val)
+
+    try:
+        return validate_version_range(vals[0], vals[1])
+    except ValueError as exc:
+        prefix_label = f"{field_prefix} " if field_prefix else ""
+        raise error_cls(f"{prefix_label}宿主版本区间无效: {exc}") from exc
+
+
+def validate_download_url(raw: str | None) -> str:
     value = (raw or "").strip()
     if not value:
         raise ArtifactValidationError("下载链接不能为空")
     if any(ch.isspace() for ch in value):
         raise ArtifactValidationError("下载链接不能包含空白字符")
-    parsed = urlparse(value)
-    allowed_schemes = {"https"} if require_https else {"http", "https"}
-    if parsed.scheme.lower() not in allowed_schemes or not parsed.hostname:
-        scheme_desc = "https://" if require_https else "http:// 或 https://"
-        raise ArtifactValidationError(f"下载链接必须是包含合法 Host 的 {scheme_desc} 地址")
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ArtifactValidationError("下载链接包含无效的主机或端口") from exc
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ArtifactValidationError("下载链接必须是包含合法主机的 HTTPS 地址")
+    if parsed.username is not None or parsed.password is not None or port is not None:
+        raise ArtifactValidationError("下载链接不得包含凭据或自定义端口")
     return value
+
+
+def validate_github_release_download_url(
+    raw: Any,
+    *,
+    repo: str,
+    version: str,
+    filename: str,
+    error_cls: type[ValueError] = ArtifactValidationError,
+) -> str:
+    """校验制品 download_url 与 repo、version 和 file 对应的 GitHub Release 附件地址完全匹配。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise error_cls("download_url 不能为空")
+    if raw != raw.strip():
+        raise error_cls(f"download_url 不能包含首尾空白: {raw!r}")
+    try:
+        clean_url = validate_download_url(raw)
+    except ArtifactValidationError as exc:
+        raise error_cls(str(exc)) from exc
+
+    clean_repo = validate_github_repo(repo, error_cls=error_cls)
+    parsed = urlparse(clean_url)
+    if parsed.query or parsed.fragment:
+        raise error_cls(f"download_url 不得包含查询参数或片段: {clean_url!r}")
+    if (parsed.hostname or "").lower() != "github.com":
+        raise error_cls(f"download_url 必须指向 github.com Release 附件: {clean_url!r}")
+
+    expected_raw_path = f"/{clean_repo}/releases/download/v{version}/{filename}"
+    expected_quoted_path = f"/{clean_repo}/releases/download/v{version}/{quote(filename, safe='-._~')}"
+    if parsed.path not in {expected_raw_path, expected_quoted_path}:
+        raise error_cls(
+            f"download_url ({clean_url}) 与仓库 {clean_repo}、版本 v{version} 及附件 {filename} 不匹配"
+            f"（预期路径 {expected_raw_path}）"
+        )
+    return clean_url
 
 
 def validate_sha256(raw: str | None) -> str:
@@ -44,15 +160,6 @@ def validate_sha256(raw: str | None) -> str:
         raise ArtifactValidationError("SHA-256 不能为空")
     if not is_valid_sha256_hex(value):
         raise ArtifactValidationError("SHA-256 必须是 64 位十六进制字符串")
-    return value
-
-
-def validate_md5(raw: str | None) -> str:
-    value = (raw or "").strip().lower()
-    if not value:
-        return ""
-    if len(value) != 32 or not all(ch in "0123456789abcdef" for ch in value):
-        raise ArtifactValidationError("MD5 必须是 32 位十六进制字符串（或留空）")
     return value
 
 
@@ -99,23 +206,18 @@ def validate_artifact_consistency(
     mode: str = "",
     schema_version: int = 1,
     protocol_version: str = "",
-    item_min_nas: str = "",
-    item_max_nas: str = "",
     art_os: str,
     art_arch: str,
-    art_min_nas: str = "",
-    art_max_nas: str = "",
+    art_min_service: str | None = None,
+    art_max_service: str | None = None,
     download_url: str = "",
     sha256: str,
-    md5: str = "",
     file_size: int,
     manifest: dict[str, Any],
-    require_download_url: bool = False,
-    require_https: bool = False,
 ) -> dict[str, Any]:
     """全量校验单个制品及其与插件身份、版本、包内 manifest.compatibility 的一致性。"""
     try:
-        validated = validate_manifest(manifest, allow_legacy_types=False)
+        validated = validate_manifest(manifest)
     except ManifestValidationError as exc:
         raise ArtifactValidationError(f"包内 manifest 无效: {exc}") from exc
 
@@ -123,20 +225,15 @@ def validate_artifact_consistency(
     if effective_type not in PUBLISHABLE_EXPAND_TYPES:
         raise ArtifactValidationError(f"扩展类型 {effective_type!r} 不允许核验或发布")
 
-    clean_url = ""
-    if download_url or require_download_url:
-        clean_url = validate_download_url(download_url, require_https=require_https)
-
+    clean_url = validate_download_url(download_url) if download_url else ""
     clean_sha256 = validate_sha256(sha256)
-    clean_md5 = validate_md5(md5)
     clean_size = validate_file_size(file_size)
 
     effective_mode = mode or validated["mode"]
     norm_os, norm_arch = validate_artifact_platform(art_os, art_arch, mode=effective_mode)
 
     try:
-        clean_item_min, clean_item_max = validate_version_range(item_min_nas, item_max_nas)
-        clean_art_min, clean_art_max = validate_version_range(art_min_nas, art_max_nas)
+        clean_art_min, clean_art_max = validate_version_range(art_min_service or "", art_max_service or "")
     except ValueError as exc:
         raise ArtifactValidationError(f"宿主版本范围无效: {exc}") from exc
 
@@ -168,8 +265,8 @@ def validate_artifact_consistency(
     compat = validated.get("compatibility") or {}
     compat_os = [x.lower() for x in (compat.get("os") or [])]
     compat_arch = [x.lower() for x in (compat.get("arch") or [])]
-    compat_min = (compat.get("min_nas_version") or "").strip()
-    compat_max = (compat.get("max_nas_version") or "").strip()
+    compat_min = (compat.get("min_service_version") or "").strip()
+    compat_max = (compat.get("max_service_version") or "").strip()
 
     if compat_os and "any" not in compat_os:
         if norm_os == "any" or norm_os not in compat_os:
@@ -182,14 +279,9 @@ def validate_artifact_consistency(
                 f"制品架构 arch={norm_arch!r} 与包内 compatibility.arch={compat_arch} 矛盾"
             )
 
-    eff_range = intersect_ranges(clean_item_min, clean_item_max, clean_art_min, clean_art_max)
-    if eff_range is None:
+    if not range_is_subset(clean_art_min, clean_art_max, compat_min, compat_max):
         raise ArtifactValidationError(
-            "版本级宿主范围与制品级宿主范围无交集，该制品无法被任何宿主选中"
-        )
-    if not range_is_subset(eff_range[0], eff_range[1], compat_min, compat_max):
-        raise ArtifactValidationError(
-            f"制品可匹配宿主版本区间 [{eff_range[0] or '-∞'}, {eff_range[1] or '+∞'}] "
+            f"制品宿主版本区间 [{clean_art_min or '-∞'}, {clean_art_max or '+∞'}] "
             f"超出包内 compatibility 允许区间 [{compat_min or '-∞'}, {compat_max or '+∞'}]"
         )
 
@@ -198,30 +290,32 @@ def validate_artifact_consistency(
         "arch": norm_arch,
         "download_url": clean_url,
         "sha256": clean_sha256,
-        "md5": clean_md5,
         "file_size": clean_size,
-        "min_nas_version": clean_art_min,
-        "max_nas_version": clean_art_max,
+        "min_service_version": clean_art_min,
+        "max_service_version": clean_art_max,
         "manifest": validated,
     }
 
 
-def validate_artifacts_no_overlap(artifacts: Iterable[Any]) -> None:
+def validate_artifacts_no_overlap(
+    artifacts: Iterable[dict[str, Any]],
+    *,
+    allow_null_bounds: bool = False,
+) -> None:
     """校验同一版本下相同规范化 (os, arch) 的制品不存在宿主版本闭区间交叠（含端点相接）。"""
     groups: dict[tuple[str, str], list[tuple[str, str, str]]] = defaultdict(list)
     for idx, art in enumerate(artifacts):
-        if isinstance(art, dict):
-            art_os = (art.get("os") or "").strip().lower()
-            art_arch = (art.get("arch") or "").strip().lower()
-            min_v = (art.get("min_nas_version") or "").strip()
-            max_v = (art.get("max_nas_version") or "").strip()
-            label = str(art.get("file") or art.get("id") or f"#{idx + 1}")
-        else:
-            art_os = (getattr(art, "os", "") or "").strip().lower()
-            art_arch = (getattr(art, "arch", "") or "").strip().lower()
-            min_v = (getattr(art, "min_nas_version", "") or "").strip()
-            max_v = (getattr(art, "max_nas_version", "") or "").strip()
-            label = str(getattr(art, "file", None) or getattr(art, "id", None) or f"#{idx + 1}")
+        if not isinstance(art, dict):
+            raise ArtifactValidationError(f"artifacts[{idx}] 必须是 JSON 对象")
+        art_os = (art.get("os") or "").strip().lower()
+        art_arch = (art.get("arch") or "").strip().lower()
+        label = str(art.get("file") or f"#{idx + 1}")
+        min_v, max_v = validate_service_version_bounds(
+            art,
+            field_prefix=f"artifacts[{idx}] ({label})",
+            allow_null=allow_null_bounds,
+            error_cls=ArtifactValidationError,
+        )
         groups[(art_os, art_arch)].append((min_v, max_v, label))
 
     for (art_os, art_arch), entries in groups.items():

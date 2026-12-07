@@ -1,6 +1,6 @@
 """受限 SemVer 2.0.0 解析、发布版本约束、闭区间运算与平台标识校验。
 
-与主程序 ``maizer_nasapp/src/core/app/compat.go`` 及官方 Registry 发布规范对齐：
+与主程序 ``lumichera_service/src/core/app/compat.go`` 及官方 Registry 发布规范对齐：
 - 通用 ``parse_semver`` 支持可选小写 ``v`` 前缀与 ``+build`` 元数据（用于宿主区间兼容解析）；
 - 官方发布 ``parse_release_version`` 严格禁止 ``v`` 前缀与 ``+build`` 元数据；
 - 官方 Git Tag ``parse_release_tag`` 要求 ``v<MAJOR.MINOR.PATCH[-prerelease]>``；
@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from functools import lru_cache, total_ordering
 
 
@@ -304,19 +303,62 @@ def normalize_platform_token(raw: str | None, *, allow_empty_as_any: bool = Fals
 _ZERO_SEMVER = SemVer(0, 0, 0)
 
 
-def version_sort_key(
-    version_str: str,
-    created_at: datetime | int | float | None = None,
-    row_id: int = 0,
-) -> tuple:
-    """版本排序键：合法 SemVer 优先于非 SemVer，同值或非 SemVer 按创建时间与 ID 降序。"""
-    ts = 0.0
-    if isinstance(created_at, (int, float)):
-        ts = float(created_at)
-    elif created_at is not None:
-        dt = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
-        ts = dt.timestamp()
+def version_sort_key(version_str: str) -> tuple[int, SemVer]:
+    """版本排序键：合法 SemVer 优先于非 SemVer，按 SemVer 升序比较。"""
     sv = try_parse_semver(version_str)
     if sv is not None:
-        return (1, sv, ts, row_id)
-    return (0, _ZERO_SEMVER, ts, row_id)
+        return (1, sv)
+    return (0, _ZERO_SEMVER)
+
+
+_RANGE_OPERATORS = (">=", "<=", "==", ">", "<", "=")
+
+
+def parse_version_range_expr(raw: str) -> tuple[tuple[str, SemVer], ...]:
+    """解析撤销规则中的 SemVer 版本范围表达式（如 '>=1.0.0,<1.0.3' 或 '1.2.0'）。
+
+    支持以逗号分隔的 AND 比较子句；运算符允许 '>=', '<=', '>', '<', '==', '=' 或省略（精确匹配）。
+    版本操作数遵循严格发布 SemVer（无 v 前缀、无 +build）。
+    """
+    if not isinstance(raw, str):
+        raise ValueError("version_range 必须是字符串")
+    expr = raw.strip()
+    if not expr:
+        raise ValueError("version_range 不能为空")
+
+    clauses: list[tuple[str, SemVer]] = []
+    for part in expr.split(","):
+        clause = part.strip()
+        if not clause:
+            raise ValueError(f"version_range 包含空子句: {raw!r}")
+        op = "="
+        ver_str = clause
+        for candidate in _RANGE_OPERATORS:
+            if clause.startswith(candidate):
+                op = "=" if candidate == "==" else candidate
+                ver_str = clause[len(candidate) :].strip()
+                break
+        if not ver_str:
+            raise ValueError(f"version_range 子句缺少版本号: {clause!r}")
+        sv = parse_release_version(ver_str)
+        clauses.append((op, sv))
+    return tuple(clauses)
+
+
+def version_matches_range_expr(version_str: str, range_expr: str) -> bool:
+    """判断发布版本是否命中撤销规则的 version_range 表达式。"""
+    target = parse_release_version(version_str)
+    clauses = parse_version_range_expr(range_expr)
+    for op, bound in clauses:
+        cmp_val = compare_semver(target, bound)
+        if op == "=" and cmp_val != 0:
+            return False
+        if op == ">" and not (cmp_val > 0):
+            return False
+        if op == ">=" and not (cmp_val >= 0):
+            return False
+        if op == "<" and not (cmp_val < 0):
+            return False
+        if op == "<=" and not (cmp_val <= 0):
+            return False
+    return True

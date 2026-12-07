@@ -1,4 +1,4 @@
-"""Maizer / Lumichera 插件契约、验包规则与静态目录常量（纯标准库，无磁盘/密钥副作用）。"""
+"""Lumichera 插件契约、验包规则与静态目录常量（纯标准库，无磁盘/密钥副作用）。"""
 
 from __future__ import annotations
 
@@ -9,9 +9,8 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 # 扩展 Manifest 契约（schema_version 1）
 EXPAND_SCHEMA_VERSION = 1
 EXPAND_KIND = "expand"
-EXPAND_DEFAULT_PROTOCOL_VERSION = "1"
+EXPAND_SUPPORTED_PROTOCOL_VERSION = "1"
 EXPAND_NAME_MAX_BYTES = 32
-EXPAND_NAME_MAX_LEN = EXPAND_NAME_MAX_BYTES
 
 # 允许公开与发布的扩展能力类型（Backup 已收回主程序内置实现，禁止新发布）
 PUBLISHABLE_EXPAND_TYPES = (
@@ -19,15 +18,11 @@ PUBLISHABLE_EXPAND_TYPES = (
     "ImageTextToVector",
     "GeoDetect",
 )
-LEGACY_EXPAND_TYPES = ("Backup",)
-EXPAND_TYPES = PUBLISHABLE_EXPAND_TYPES
-ALL_EXPAND_TYPES = PUBLISHABLE_EXPAND_TYPES + LEGACY_EXPAND_TYPES
 
 EXPAND_TYPE_LABELS = {
     "FaceDetect": "人脸识别",
     "ImageTextToVector": "图文转向量",
     "GeoDetect": "地理识别",
-    "Backup": "备份（历史遗留，禁止新发布）",
 }
 
 EXPAND_MODES = (
@@ -63,7 +58,17 @@ REGISTRY_ICON_ALLOWED_EXTENSIONS = ("png",)
 REGISTRY_ICON_MAX_WIDTH = 1024
 REGISTRY_ICON_MAX_HEIGHT = 1024
 
-# CI 验包清单与输出报告契约版本
+# CI 验包清单、签名目标与输出报告契约常量
 RELEASE_ASSETS_SCHEMA_VERSION = 1
 VERIFICATION_REPORT_SCHEMA_VERSION = 1
 INSPECTION_RULE_VERSION = "v2"
+CATALOG_TARGET_FORMAT = "lumichera-registry-catalog/1"
+REVOCATIONS_TARGET_FORMAT = "lumichera-registry-revocations/1"
+SIGNED_TARGET_SCHEMA_VERSION = 1
+REVOCATION_SCOPES = ("plugin", "version", "sha256")
+
+# 官方 Registry 与本地预览默认配置（公钥根随项目审查交付，不含任何私钥）
+OFFICIAL_REGISTRY_URL = "https://lumichera.github.io/lumichera_plugin_registry"
+OFFICIAL_REGISTRY_REPO_URL = "https://github.com/Lumichera/lumichera_plugin_registry"
+OFFICIAL_TUF_ROOT_PATH = Path(__file__).resolve().parent / "trust" / "official-root.json"
+DEFAULT_PREVIEW_CACHE_DIR = ".panel-cache"

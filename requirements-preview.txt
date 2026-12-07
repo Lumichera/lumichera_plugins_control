@@ -1,0 +1,4 @@
+# 仅本地联网同步预览（sync-preview / VS Code F5）需要安装此文件中的依赖；
+# CI 验包（verify-release / inspect / hash）与纯静态面板生成（build-panel / preview-panel）
+# 仅使用 Python 3.10+ 标准库，无需安装任何第三方包。
+tuf>=5.0,<8.0

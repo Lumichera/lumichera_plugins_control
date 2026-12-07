@@ -1,17 +1,18 @@
 """GitHub Actions 独立验包核心（无 SQLite、无登录、无旧后台密钥依赖，纯静态校验）。
 
 职责：
-1. 读取并校验 ``release-assets.json`` (schema_version=1) 及对应目录中的 Maizer ZIP 附件；
-2. 核对插件 ID、预期版本 / Git Tag、预发布标记、能力类型、运行模式、附件身份与实际大小/SHA-256；
+1. 读取并校验 ``release-assets.json`` (schema_version=1) 及对应目录中的 Lumichera ZIP 附件；
+2. 核对插件 ID、预期版本 / Git Tag、预发布标记、能力类型、运行模式、仓库、附件身份与实际大小/SHA-256；
 3. 复用 ``app.manifest``、``app.artifacts``、``app.semver``、``app.icons`` 执行完整 ZIP 安全、
    Manifest 契约、Unix 可执行权限位、图标安全与官方目录 PNG 规范、平台组合及同平台宿主闭区间防交叠校验；
-4. 输出机器可读的结构化 JSON 报告及可公开裁剪摘要；不执行包内 ``check_args`` 或任何可执行文件。
+4. 输出机器可读的结构化 JSON 报告及按白名单校验的可公开摘要；不执行包内 ``check_args`` 或任何可执行文件。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,9 @@ from app.artifacts import (
     validate_artifacts_no_overlap,
     validate_download_url,
     validate_file_size,
+    validate_github_release_download_url,
+    validate_github_repo,
+    validate_service_version_bounds,
     validate_sha256,
 )
 from app.config import (
@@ -37,13 +41,15 @@ from app.config import (
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.ids import ITEM_ID_HINT, is_valid_item_id
 from app.manifest import ManifestValidationError, inspect_expand_zip
-from app.semver import parse_release_tag, parse_release_version, validate_version_range
+from app.semver import parse_release_tag, parse_release_version
 
 _HASH_CHUNK_SIZE = 1024 * 1024
+_SHA1_LOWER_RE = re.compile(r"^[0-9a-f]{40}$")
+PUBLIC_VERIFICATION_FORMAT = "lumichera-verification-public/1"
 
 
 class ReleaseAssetsError(ValueError):
-    """release-assets.json 或附件身份清单格式无效。"""
+    """release-assets.json、附件身份清单或公开验包摘要格式无效。"""
 
 
 @dataclass
@@ -79,7 +85,6 @@ class ReleaseContext:
     actions_run_url: str = ""
     asset_identities: dict[str, dict[str, Any]] | None = None
     require_asset_identities: bool = False
-    require_https_download_url: bool = True
     extract_icons_dir: Path | None = None
     warnings: list[str] = field(default_factory=list)
 
@@ -106,23 +111,14 @@ def _validate_flat_asset_filename(raw: Any, idx: int) -> str:
     return raw
 
 
-def _validate_optional_range_version(raw: Any, field_name: str) -> str:
-    if raw is None or raw == "":
-        return ""
-    if not isinstance(raw, str):
-        raise ReleaseAssetsError(f"{field_name} 必须是字符串")
-    val = raw.strip()
-    if not val:
-        return ""
-    try:
-        parse_release_version(val)
-    except ValueError as exc:
-        raise ReleaseAssetsError(f"{field_name} 无效: {exc}") from exc
-    return val
-
-
 def parse_release_assets(raw: Any) -> list[dict[str, str]]:
-    """解析并校验 GitHub Release 附带的 ``release-assets.json`` (V1)。"""
+    """解析并校验 GitHub Release 附带的 ``release-assets.json`` (V1)。
+
+    按开发规范 §5.2：
+    - 必填 schema_version=1 与非空 artifacts 数组；
+    - 每条记录校验 file、os、arch 及可选字符串边界 min_service_version/max_service_version；
+    - 显式忽略未知字段（包括历史遗留字段名）。
+    """
     if not isinstance(raw, dict):
         raise ReleaseAssetsError("release-assets.json 根节点必须是 JSON 对象")
 
@@ -156,24 +152,22 @@ def parse_release_assets(raw: Any) -> list[dict[str, str]]:
         except ArtifactValidationError as exc:
             raise ReleaseAssetsError(f"artifacts[{idx}] ({filename}) 平台无效: {exc}") from exc
 
-        min_ver = _validate_optional_range_version(
-            entry.get("min_nas_version", ""), f"artifacts[{idx}].min_nas_version"
+        clean_min, clean_max = validate_service_version_bounds(
+            entry,
+            field_prefix=f"artifacts[{idx}] ({filename})",
+            require_keys=False,
+            allow_null=False,
+            strict_release_semver=True,
+            error_cls=ReleaseAssetsError,
         )
-        max_ver = _validate_optional_range_version(
-            entry.get("max_nas_version", ""), f"artifacts[{idx}].max_nas_version"
-        )
-        try:
-            clean_min, clean_max = validate_version_range(min_ver, max_ver)
-        except ValueError as exc:
-            raise ReleaseAssetsError(f"artifacts[{idx}] ({filename}) 宿主兼容区间无效: {exc}") from exc
 
         normalized.append(
             {
                 "file": filename,
                 "os": norm_os,
                 "arch": norm_arch,
-                "min_nas_version": clean_min,
-                "max_nas_version": clean_max,
+                "min_service_version": clean_min,
+                "max_service_version": clean_max,
             }
         )
     return normalized
@@ -182,10 +176,11 @@ def parse_release_assets(raw: Any) -> list[dict[str, str]]:
 def parse_asset_identities(raw: Any) -> dict[str, dict[str, Any]]:
     """解析 CI 提供的 GitHub Release 附件身份清单。
 
-    支持两种输入结构：
-    1. GitHub Release API ``assets`` 数组（元素含 ``name``/``file``、``id``/``asset_id``、
-       ``browser_download_url``/``download_url``、``size``、可选 ``expected_sha256``）；
-    2. 按文件名映射的字典 ``{"pkg.zip": {"asset_id": ..., "download_url": ..., "size": ...}}``。
+    支持两种文档定义的输入结构：
+    1. GitHub Release API ``assets`` 数组或含 ``assets`` 数组的 Release 对象
+       （元素含 ``name``、``id``、``size``、``browser_download_url``，可选 ``expected_sha256``）；
+    2. 按文件名映射的字典 ``{"pkg.zip": {"asset_id": ..., "download_url": ..., "size": ...}}``
+       （同样接受 GitHub API 字段名 ``id``、``browser_download_url``）。
     """
     if raw is None:
         return {}
@@ -197,9 +192,9 @@ def parse_asset_identities(raw: Any) -> dict[str, dict[str, Any]]:
         for idx, item in enumerate(raw):
             if not isinstance(item, dict):
                 raise ReleaseAssetsError(f"asset_identities[{idx}] 必须是对象")
-            name = item.get("name") or item.get("file") or ""
-            if not isinstance(name, str) or not name.strip():
-                raise ReleaseAssetsError(f"asset_identities[{idx}] 缺少有效文件名 (name/file)")
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ReleaseAssetsError(f"asset_identities[{idx}] 缺少有效文件名 (name)")
             if name in result:
                 raise ReleaseAssetsError(f"asset_identities 包含重复附件名: {name!r}")
             result[name] = _normalize_identity_entry(name, item)
@@ -207,7 +202,7 @@ def parse_asset_identities(raw: Any) -> dict[str, dict[str, Any]]:
 
     if isinstance(raw, dict):
         for name, item in raw.items():
-            if not isinstance(name, str) or not name.strip():
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
                 raise ReleaseAssetsError("asset_identities 的键必须是非空文件名")
             if not isinstance(item, dict):
                 raise ReleaseAssetsError(f"asset_identities[{name!r}] 必须是对象")
@@ -218,42 +213,54 @@ def parse_asset_identities(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 def _normalize_identity_entry(name: str, item: dict[str, Any]) -> dict[str, Any]:
-    asset_id = item.get("asset_id")
-    if asset_id is None:
-        asset_id = item.get("id", "")
-    if asset_id is None:
-        asset_id = ""
-    if isinstance(asset_id, bool) or not isinstance(asset_id, (int, str)):
-        raise ReleaseAssetsError(f"附件 {name!r} 的 asset_id 必须是整数或字符串")
+    asset_id: int | None = None
+    has_asset_id = "asset_id" in item or "id" in item
+    if has_asset_id:
+        raw_id = item["asset_id"] if "asset_id" in item else item["id"]
+        if "asset_id" in item and "id" in item and item["asset_id"] != item["id"]:
+            raise ReleaseAssetsError(f"附件 {name!r} 的 asset_id 与 id 冲突")
+        if raw_id is not None:
+            if not _is_strict_int(raw_id) or raw_id <= 0:
+                raise ReleaseAssetsError(f"附件 {name!r} 的 asset_id/id 必须是正整数")
+            asset_id = int(raw_id)
 
-    download_url = item.get("download_url")
-    if download_url is None:
-        download_url = item.get("browser_download_url", "")
-    if download_url is None:
-        download_url = ""
-    if not isinstance(download_url, str):
-        raise ReleaseAssetsError(f"附件 {name!r} 的 download_url 必须是字符串")
+    download_url = ""
+    has_dl = "download_url" in item or "browser_download_url" in item
+    if has_dl:
+        raw_dl = item["download_url"] if "download_url" in item else item["browser_download_url"]
+        if (
+            "download_url" in item
+            and "browser_download_url" in item
+            and item["download_url"] != item["browser_download_url"]
+        ):
+            raise ReleaseAssetsError(f"附件 {name!r} 的 download_url 与 browser_download_url 冲突")
+        if raw_dl is not None:
+            if not isinstance(raw_dl, str):
+                raise ReleaseAssetsError(f"附件 {name!r} 的 download_url 必须是字符串")
+            download_url = raw_dl.strip()
 
-    reported_size = item.get("size")
-    if reported_size is None:
-        reported_size = item.get("file_size")
-    if reported_size is not None:
-        if not _is_strict_int(reported_size) or reported_size < 0:
-            raise ReleaseAssetsError(f"附件 {name!r} 的 size 必须是 >= 0 的整数")
+    reported_size: int | None = None
+    if "size" in item and item["size"] is not None:
+        raw_size = item["size"]
+        if not _is_strict_int(raw_size) or raw_size <= 0:
+            raise ReleaseAssetsError(f"附件 {name!r} 的 size 必须是正整数")
+        reported_size = int(raw_size)
 
-    expected_sha256 = item.get("expected_sha256") or item.get("sha256") or ""
-    if not isinstance(expected_sha256, str):
-        raise ReleaseAssetsError(f"附件 {name!r} 的 expected_sha256 必须是字符串")
-    if expected_sha256.strip():
-        try:
-            expected_sha256 = validate_sha256(expected_sha256)
-        except ArtifactValidationError as exc:
-            raise ReleaseAssetsError(f"附件 {name!r} 的预期 SHA-256 无效: {exc}") from exc
+    expected_sha256 = ""
+    if "expected_sha256" in item and item["expected_sha256"] is not None:
+        raw_sha = item["expected_sha256"]
+        if not isinstance(raw_sha, str):
+            raise ReleaseAssetsError(f"附件 {name!r} 的 expected_sha256 必须是字符串")
+        if raw_sha.strip():
+            try:
+                expected_sha256 = validate_sha256(raw_sha)
+            except ArtifactValidationError as exc:
+                raise ReleaseAssetsError(f"附件 {name!r} 的预期 SHA-256 无效: {exc}") from exc
 
     return {
         "name": name,
         "asset_id": asset_id,
-        "download_url": download_url.strip(),
+        "download_url": download_url,
         "reported_size": reported_size,
         "expected_sha256": expected_sha256,
     }
@@ -307,6 +314,34 @@ def verify_release(
             f"预期运行模式 {expected_mode!r} 不合法，可选: {', '.join(EXPAND_MODES)}",
             field_name="expected_mode",
         )
+
+    valid_repo = ""
+    raw_repo = context.repo or ""
+    if raw_repo:
+        try:
+            valid_repo = validate_github_repo(raw_repo)
+        except ArtifactValidationError as exc:
+            _add_error("INVALID_REPO", str(exc), field_name="repo")
+    elif context.require_asset_identities:
+        _add_error("MISSING_REPO", "已启用附件身份校验，必须提供有效的 --repo (owner/repo)", field_name="repo")
+
+    valid_commit_sha = ""
+    if context.commit_sha:
+        if not isinstance(context.commit_sha, str) or not _SHA1_LOWER_RE.fullmatch(context.commit_sha):
+            _add_error(
+                "INVALID_COMMIT_SHA",
+                f"commit_sha 必须是 40 位小写十六进制 SHA-1: {context.commit_sha!r}",
+                field_name="commit_sha",
+            )
+        else:
+            valid_commit_sha = context.commit_sha
+
+    valid_release_id: int | str = ""
+    if context.release_id != "" and context.release_id is not None:
+        try:
+            valid_release_id = _optional_asset_or_release_id(context.release_id, "release_id")
+        except ReleaseAssetsError as exc:
+            _add_error("INVALID_RELEASE_ID", str(exc), field_name="release_id")
 
     resolved_version = ""
     resolved_sv = None
@@ -379,7 +414,6 @@ def verify_release(
         warnings.append(f"附件目录中存在未在 release-assets.json 声明的 ZIP 文件: {', '.join(extra_zips)}")
 
     artifact_reports: list[dict[str, Any]] = []
-    passed_artifacts_for_overlap: list[dict[str, Any]] = []
     canonical_manifest: dict[str, Any] | None = None
     selected_icon_info: dict[str, Any] = {
         "present": False,
@@ -404,8 +438,8 @@ def verify_release(
         fname = decl["file"]
         art_os = decl["os"]
         art_arch = decl["arch"]
-        art_min = decl["min_nas_version"]
-        art_max = decl["max_nas_version"]
+        art_min = decl["min_service_version"]
+        art_max = decl["max_service_version"]
 
         art_errors: list[VerificationErrorItem] = []
         art_warnings: list[str] = []
@@ -416,21 +450,45 @@ def verify_release(
             errors.append(item)
 
         identity = identities.get(fname)
-        asset_id: str | int = ""
+        asset_id: int | str = ""
         download_url = ""
         if identities or context.require_asset_identities:
             if identity is None:
                 _art_err("ASSET_IDENTITY_MISSING", f"附件 {fname!r} 未出现在 GitHub Release 附件身份清单中", "asset_id")
             else:
-                asset_id = identity.get("asset_id", "")
+                raw_asset_id = identity.get("asset_id")
+                if raw_asset_id is None:
+                    if context.require_asset_identities:
+                        _art_err("ASSET_ID_MISSING", f"附件 {fname!r} 缺少有效的 GitHub Asset ID", "asset_id")
+                else:
+                    asset_id = int(raw_asset_id)
+
+                reported_size = identity.get("reported_size")
+                if reported_size is None and context.require_asset_identities:
+                    _art_err("ASSET_SIZE_MISSING", f"附件 {fname!r} 缺少 GitHub Release 附件大小 (size)", "size")
+
                 download_url = identity.get("download_url", "")
-                if download_url:
-                    try:
-                        download_url = validate_download_url(
-                            download_url, require_https=context.require_https_download_url
+                if not download_url:
+                    if context.require_asset_identities:
+                        _art_err(
+                            "ASSET_DOWNLOAD_URL_MISSING",
+                            f"附件 {fname!r} 缺少 GitHub Release 下载地址 (download_url)",
+                            "download_url",
                         )
+                else:
+                    try:
+                        if valid_repo and resolved_version:
+                            download_url = validate_github_release_download_url(
+                                download_url,
+                                repo=valid_repo,
+                                version=resolved_version,
+                                filename=fname,
+                            )
+                        else:
+                            download_url = validate_download_url(download_url)
                     except ArtifactValidationError as exc:
-                        _art_err("INVALID_DOWNLOAD_URL", str(exc), "download_url")
+                        err_code = "DOWNLOAD_URL_MISMATCH" if (valid_repo and resolved_version) else "INVALID_DOWNLOAD_URL"
+                        _art_err(err_code, str(exc), "download_url")
 
         file_path = dir_entries.get(fname)
         file_size = 0
@@ -501,14 +559,12 @@ def verify_release(
                             schema_version=1,
                             art_os=art_os,
                             art_arch=art_arch,
-                            art_min_nas=art_min,
-                            art_max_nas=art_max,
+                            art_min_service=art_min,
+                            art_max_service=art_max,
                             download_url=download_url,
                             sha256=sha256,
                             file_size=file_size,
                             manifest=manifest,
-                            require_download_url=False,
-                            require_https=context.require_https_download_url,
                         )
                     except ArtifactValidationError as exc:
                         _art_err("ARTIFACT_CONSISTENCY_FAILED", str(exc), "compatibility")
@@ -574,8 +630,8 @@ def verify_release(
             "file": fname,
             "os": art_os,
             "arch": art_arch,
-            "min_nas_version": art_min,
-            "max_nas_version": art_max,
+            "min_service_version": art_min,
+            "max_service_version": art_max,
             "file_size": file_size,
             "sha256": sha256,
             "asset_id": asset_id,
@@ -590,8 +646,6 @@ def verify_release(
             "warnings": art_warnings,
         }
         artifact_reports.append(art_record)
-        if art_ok:
-            passed_artifacts_for_overlap.append(art_record)
 
     # 校验同版本同平台宿主闭区间交叠（即使个别其他附件失败，也对声明列表执行全量交叠检查以一次性暴露问题）
     if declared_artifacts:
@@ -632,9 +686,9 @@ def verify_release(
         "homepage": manifest_meta.get("homepage", ""),
         "protocol_version": manifest_meta.get("protocol_version", ""),
         "release": {
-            "repo": context.repo,
-            "commit_sha": context.commit_sha,
-            "release_id": context.release_id,
+            "repo": valid_repo or context.repo,
+            "commit_sha": valid_commit_sha,
+            "release_id": valid_release_id,
             "release_url": context.release_url,
             "approval_pr_url": context.approval_pr_url,
             "actions_run_url": context.actions_run_url,
@@ -651,71 +705,190 @@ def verify_release(
     return report
 
 
-def sanitize_public_verification_report(report: dict[str, Any]) -> dict[str, Any]:
-    """裁剪验包报告为可发布到 GitHub Pages 的公开只读结果（不含任何本地路径或私有审核日志）。"""
-    icon = report.get("icon") or {}
-    release = report.get("release") or {}
+def _require_non_neg_int(raw: Any, field_name: str) -> int:
+    if not _is_strict_int(raw) or raw < 0:
+        raise ReleaseAssetsError(f"{field_name} 必须是 >= 0 的整数")
+    return int(raw)
+
+
+def _optional_bool_or_none(raw: Any, field_name: str) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    raise ReleaseAssetsError(f"{field_name} 必须是布尔值或 null")
+
+
+def _optional_str_field(raw: dict[str, Any], key: str, prefix: str = "") -> str:
+    val = raw.get(key)
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        full = f"{prefix}.{key}" if prefix else key
+        raise ReleaseAssetsError(f"{full} 必须是字符串")
+    return val
+
+
+def _optional_asset_or_release_id(raw: Any, field_name: str) -> int | str:
+    if raw is None or raw == "":
+        return ""
+    if _is_strict_int(raw) and raw > 0:
+        return int(raw)
+    if isinstance(raw, str) and raw.strip().isdigit() and int(raw.strip()) > 0:
+        return int(raw.strip())
+    raise ReleaseAssetsError(f"{field_name} 必须是正整数或空值")
+
+
+def _build_public_verification_output(raw: dict[str, Any], *, from_public_summary: bool) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ReleaseAssetsError("验包报告必须是 JSON 对象")
+
+    schema_version = raw.get("schema_version")
+    if not _is_strict_int(schema_version) or schema_version != VERIFICATION_REPORT_SCHEMA_VERSION:
+        raise ReleaseAssetsError(
+            f"验包报告 schema_version 必须为整数 {VERIFICATION_REPORT_SCHEMA_VERSION}"
+        )
+
+    if not isinstance(raw.get("ok"), bool):
+        raise ReleaseAssetsError("验包报告 ok 必须是布尔值")
+
+    icon_raw = raw.get("icon")
+    if icon_raw is None:
+        icon_raw = {}
+    if not isinstance(icon_raw, dict):
+        raise ReleaseAssetsError("验包报告 icon 必须是对象")
+
+    release_raw = raw.get("release")
+    if release_raw is None:
+        release_raw = {}
+    if not isinstance(release_raw, dict):
+        raise ReleaseAssetsError("验包报告 release 必须是对象")
+
+    artifacts_raw = raw.get("artifacts")
+    if artifacts_raw is None:
+        artifacts_raw = []
+    if not isinstance(artifacts_raw, list):
+        raise ReleaseAssetsError("验包报告 artifacts 必须是数组")
+
     public_artifacts: list[dict[str, Any]] = []
-    for art in report.get("artifacts") or []:
+    for idx, art in enumerate(artifacts_raw):
         if not isinstance(art, dict):
-            continue
+            raise ReleaseAssetsError(f"artifacts[{idx}] 必须是对象")
+        if not isinstance(art.get("ok"), bool):
+            raise ReleaseAssetsError(f"artifacts[{idx}].ok 必须是布尔值")
+
+        min_ver, max_ver = validate_service_version_bounds(
+            art,
+            field_prefix=f"artifacts[{idx}]",
+            require_keys=True,
+            allow_null=False,
+            strict_release_semver=True,
+            error_cls=ReleaseAssetsError,
+        )
+
+        if from_public_summary:
+            if "errors" in art:
+                raise ReleaseAssetsError(f"公开校验摘要 artifacts[{idx}] 不得包含受限 errors 明细")
+            art_error_count = _require_non_neg_int(art.get("error_count", 0), f"artifacts[{idx}].error_count")
+            art_warning_count = _require_non_neg_int(art.get("warning_count", 0), f"artifacts[{idx}].warning_count")
+        else:
+            raw_art_errors = art.get("errors", [])
+            raw_art_warnings = art.get("warnings", [])
+            if not isinstance(raw_art_errors, list):
+                raise ReleaseAssetsError(f"artifacts[{idx}].errors 必须是数组")
+            if not isinstance(raw_art_warnings, list):
+                raise ReleaseAssetsError(f"artifacts[{idx}].warnings 必须是数组")
+            art_error_count = len(raw_art_errors)
+            art_warning_count = len(raw_art_warnings)
+
         public_artifacts.append(
             {
-                "file": str(art.get("file") or ""),
-                "os": str(art.get("os") or ""),
-                "arch": str(art.get("arch") or ""),
-                "min_nas_version": str(art.get("min_nas_version") or ""),
-                "max_nas_version": str(art.get("max_nas_version") or ""),
-                "file_size": int(art.get("file_size") or 0),
-                "sha256": str(art.get("sha256") or ""),
-                "asset_id": art.get("asset_id", ""),
-                "download_url": str(art.get("download_url") or ""),
-                "package_root": str(art.get("package_root") or ""),
-                "entry_count": int(art.get("entry_count") or 0),
-                "uncompressed_bytes": int(art.get("uncompressed_bytes") or 0),
-                "command_exact_match": art.get("command_exact_match"),
-                "command_has_unix_exec_bit": art.get("command_has_unix_exec_bit"),
-                "ok": bool(art.get("ok")),
-                "warning_count": len(art.get("warnings") or []),
-                "error_count": len(art.get("errors") or []),
+                "file": _optional_str_field(art, "file", f"artifacts[{idx}]"),
+                "os": _optional_str_field(art, "os", f"artifacts[{idx}]"),
+                "arch": _optional_str_field(art, "arch", f"artifacts[{idx}]"),
+                "min_service_version": min_ver,
+                "max_service_version": max_ver,
+                "file_size": _require_non_neg_int(art.get("file_size", 0), f"artifacts[{idx}].file_size"),
+                "sha256": _optional_str_field(art, "sha256", f"artifacts[{idx}]").lower(),
+                "asset_id": _optional_asset_or_release_id(art.get("asset_id", ""), f"artifacts[{idx}].asset_id"),
+                "download_url": _optional_str_field(art, "download_url", f"artifacts[{idx}]"),
+                "package_root": _optional_str_field(art, "package_root", f"artifacts[{idx}]"),
+                "entry_count": _require_non_neg_int(art.get("entry_count", 0), f"artifacts[{idx}].entry_count"),
+                "uncompressed_bytes": _require_non_neg_int(
+                    art.get("uncompressed_bytes", 0), f"artifacts[{idx}].uncompressed_bytes"
+                ),
+                "command_exact_match": _optional_bool_or_none(
+                    art.get("command_exact_match"), f"artifacts[{idx}].command_exact_match"
+                ),
+                "command_has_unix_exec_bit": _optional_bool_or_none(
+                    art.get("command_has_unix_exec_bit"), f"artifacts[{idx}].command_has_unix_exec_bit"
+                ),
+                "ok": bool(art["ok"]),
+                "warning_count": art_warning_count,
+                "error_count": art_error_count,
             }
         )
 
+    if from_public_summary:
+        error_count = _require_non_neg_int(raw.get("error_count"), "error_count")
+        warning_count = _require_non_neg_int(raw.get("warning_count"), "warning_count")
+    else:
+        raw_errors = raw.get("errors")
+        raw_warnings = raw.get("warnings")
+        if not isinstance(raw_errors, list) or not isinstance(raw_warnings, list):
+            raise ReleaseAssetsError("完整验包报告 errors 和 warnings 必须是数组")
+        error_count = len(raw_errors)
+        warning_count = len(raw_warnings)
+
     return {
-        "schema_version": int(report.get("schema_version") or VERIFICATION_REPORT_SCHEMA_VERSION),
-        "rule_version": str(report.get("rule_version") or INSPECTION_RULE_VERSION),
-        "ok": bool(report.get("ok")),
-        "checked_at": str(report.get("checked_at") or ""),
-        "plugin_id": str(report.get("plugin_id") or ""),
-        "version": str(report.get("version") or ""),
-        "tag": str(report.get("tag") or ""),
-        "channel": str(report.get("channel") or "stable"),
-        "prerelease": bool(report.get("prerelease")),
-        "type": str(report.get("type") or ""),
-        "mode": str(report.get("mode") or ""),
-        "name": str(report.get("name") or ""),
-        "protocol_version": str(report.get("protocol_version") or ""),
+        "format": PUBLIC_VERIFICATION_FORMAT,
+        "schema_version": VERIFICATION_REPORT_SCHEMA_VERSION,
+        "rule_version": _optional_str_field(raw, "rule_version") or INSPECTION_RULE_VERSION,
+        "ok": bool(raw["ok"]),
+        "checked_at": _optional_str_field(raw, "checked_at"),
+        "plugin_id": _optional_str_field(raw, "plugin_id"),
+        "version": _optional_str_field(raw, "version"),
+        "tag": _optional_str_field(raw, "tag"),
+        "channel": _optional_str_field(raw, "channel") or "stable",
+        "prerelease": bool(raw.get("prerelease", False)),
+        "type": _optional_str_field(raw, "type"),
+        "mode": _optional_str_field(raw, "mode"),
+        "name": _optional_str_field(raw, "name"),
+        "protocol_version": _optional_str_field(raw, "protocol_version"),
         "release": {
-            "repo": str(release.get("repo") or ""),
-            "commit_sha": str(release.get("commit_sha") or ""),
-            "release_id": release.get("release_id", ""),
-            "release_url": str(release.get("release_url") or ""),
-            "approval_pr_url": str(release.get("approval_pr_url") or ""),
-            "actions_run_url": str(release.get("actions_run_url") or ""),
-            "tag": str(release.get("tag") or ""),
+            "repo": _optional_str_field(release_raw, "repo", "release"),
+            "commit_sha": _optional_str_field(release_raw, "commit_sha", "release"),
+            "release_id": _optional_asset_or_release_id(release_raw.get("release_id", ""), "release.release_id"),
+            "release_url": _optional_str_field(release_raw, "release_url", "release"),
+            "approval_pr_url": _optional_str_field(release_raw, "approval_pr_url", "release"),
+            "actions_run_url": _optional_str_field(release_raw, "actions_run_url", "release"),
+            "tag": _optional_str_field(release_raw, "tag", "release"),
         },
         "icon": {
-            "present": bool(icon.get("present")),
-            "eligible": bool(icon.get("eligible")),
-            "ext": str(icon.get("ext") or ""),
-            "sha256": str(icon.get("sha256") or ""),
-            "size_bytes": int(icon.get("size_bytes") or 0),
-            "width": int(icon.get("width") or 0),
-            "height": int(icon.get("height") or 0),
-            "target_path": str(icon.get("target_path") or ""),
+            "present": bool(icon_raw.get("present", False)),
+            "eligible": bool(icon_raw.get("eligible", False)),
+            "ext": _optional_str_field(icon_raw, "ext", "icon"),
+            "sha256": _optional_str_field(icon_raw, "sha256", "icon").lower(),
+            "size_bytes": _require_non_neg_int(icon_raw.get("size_bytes", 0), "icon.size_bytes"),
+            "width": _require_non_neg_int(icon_raw.get("width", 0), "icon.width"),
+            "height": _require_non_neg_int(icon_raw.get("height", 0), "icon.height"),
+            "target_path": _optional_str_field(icon_raw, "target_path", "icon"),
         },
         "artifacts": public_artifacts,
-        "error_count": len(report.get("errors") or []),
-        "warning_count": len(report.get("warnings") or []),
-        "warnings": [str(w) for w in (report.get("warnings") or [])],
+        "error_count": error_count,
+        "warning_count": warning_count,
     }
+
+
+def validate_public_verification_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """按白名单校验已有的公开校验摘要，保留既有错误与告警计数并舍弃未声明字段。"""
+    if not isinstance(summary, dict) or summary.get("format") != PUBLIC_VERIFICATION_FORMAT:
+        raise ReleaseAssetsError(f"公开校验摘要 format 必须为 {PUBLIC_VERIFICATION_FORMAT!r}")
+    if "errors" in summary:
+        raise ReleaseAssetsError("公开校验摘要不得包含受限 errors 明细")
+    return _build_public_verification_output(summary, from_public_summary=True)
+
+
+def sanitize_public_verification_report(report: dict[str, Any]) -> dict[str, Any]:
+    """裁剪完整验包报告为可公开摘要（不含本地路径或受限审核详情）。"""
+    return _build_public_verification_output(report, from_public_summary=False)

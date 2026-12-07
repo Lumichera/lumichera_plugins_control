@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import builtins
+import functools
+import hashlib
+import http.server
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from securesystemslib._vendor.ed25519 import ed25519
+from securesystemslib.signer import SSlibKey, Signature, Signer
+from tuf.api.metadata import MetaFile, Metadata, Role, Root, Snapshot, TargetFile, Targets, Timestamp
+
+
+class _PureEd25519Signer(Signer):
+    """纯 Python Ed25519 测试签名器，仅依赖 python-tuf 自带 securesystemslib。"""
+
+    def __init__(self, seed: bytes) -> None:
+        self._seed = seed
+        self._pub = ed25519.publickey_unsafe(seed)
+        pub_hex = self._pub.hex()
+        canonical = json.dumps(
+            {"keytype": "ed25519", "keyval": {"public": pub_hex}, "scheme": "ed25519"},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        keyid = hashlib.sha256(canonical).hexdigest()
+        self._public_key = SSlibKey(
+            keyid=keyid,
+            keytype="ed25519",
+            scheme="ed25519",
+            keyval={"public": pub_hex},
+        )
+
+    @classmethod
+    def generate(cls) -> _PureEd25519Signer:
+        return cls(os.urandom(32))
+
+    @classmethod
+    def from_priv_key_uri(cls, priv_key_uri, public_key, secrets_handler=None):  # pragma: no cover
+        raise NotImplementedError
+
+    @property
+    def public_key(self) -> SSlibKey:
+        return self._public_key
+
+    def sign(self, payload: bytes) -> Signature:
+        sig = ed25519.signature_unsafe(payload, self._seed, self._pub)
+        return Signature(self._public_key.keyid, sig.hex())
+
+from app.cli import main
+from app.panel_builder import build_panel, verify_panel_output
+from app.registry_sync import RegistrySyncError, sync_and_build_snapshot
+
+
+def _make_catalog(revision: int, version: str = "1.0.0", release_id: int = 464333270) -> bytes:
+    doc = {
+        "format": "lumichera-registry-catalog/1",
+        "schema_version": 1,
+        "revision": revision,
+        "plugins": [
+            {
+                "plugin_id": "example-plugin",
+                "repo": "Lumichera/example-plugin",
+                "schema_version": 1,
+                "type": "FaceDetect",
+                "name": "Example Plugin",
+                "versions": [
+                    {
+                        "version": version,
+                        "channel": "stable",
+                        "mode": "managed",
+                        "tag": f"v{version}",
+                        "commit_sha": "d1492f6a904c73ea43d61b25b9bef8866b3ba053",
+                        "release_id": release_id,
+                        "artifacts": [
+                            {
+                                "file": f"example-plugin-{version}-linux-amd64.zip",
+                                "asset_id": 815977922 + release_id % 10,
+                                "download_url": f"https://github.com/Lumichera/example-plugin/releases/download/v{version}/example-plugin-{version}-linux-amd64.zip",
+                                "os": "linux",
+                                "arch": "amd64",
+                                "min_service_version": None,
+                                "max_service_version": None,
+                                "size": 1762,
+                                "sha256": "24be1e4aedb57ccf490342ff3a7d44fe43cdc74c3207635d2df64ec18e07e653",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _make_revocations(revision: int, rules: list[dict] | None = None) -> bytes:
+    doc = {
+        "format": "lumichera-registry-revocations/1",
+        "schema_version": 1,
+        "revision": revision,
+        "rules": rules or [],
+        "releases": [],
+    }
+    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+class _TestTufRepo:
+    """用 python-tuf 构造真实 Ed25519 签名、consistent_snapshot=True 的测试 Registry 站点。"""
+
+    def __init__(self, site_dir: Path) -> None:
+        self.site_dir = site_dir
+        self.meta_dir = site_dir / "metadata"
+        self.targets_dir = site_dir / "targets"
+        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        self.targets_dir.mkdir(parents=True, exist_ok=True)
+
+        self.root_signer = _PureEd25519Signer.generate()
+        self.targets_signer = _PureEd25519Signer.generate()
+        self.snapshot_signer = _PureEd25519Signer.generate()
+        self.timestamp_signer = _PureEd25519Signer.generate()
+
+        expires = datetime.now(timezone.utc) + timedelta(days=90)
+        root = Root(
+            version=1,
+            expires=expires,
+            keys={
+                self.root_signer.public_key.keyid: self.root_signer.public_key,
+                self.targets_signer.public_key.keyid: self.targets_signer.public_key,
+                self.snapshot_signer.public_key.keyid: self.snapshot_signer.public_key,
+                self.timestamp_signer.public_key.keyid: self.timestamp_signer.public_key,
+            },
+            roles={
+                "root": Role([self.root_signer.public_key.keyid], threshold=1),
+                "targets": Role([self.targets_signer.public_key.keyid], threshold=1),
+                "snapshot": Role([self.snapshot_signer.public_key.keyid], threshold=1),
+                "timestamp": Role([self.timestamp_signer.public_key.keyid], threshold=1),
+            },
+            consistent_snapshot=True,
+        )
+        root_meta = Metadata(root)
+        root_meta.sign(self.root_signer)
+        self.root_bytes = root_meta.to_bytes()
+        (self.meta_dir / "1.root.json").write_bytes(self.root_bytes)
+        (self.meta_dir / "root.json").write_bytes(self.root_bytes)
+
+        self.targets_version = 0
+        self.snapshot_version = 0
+        self.timestamp_version = 0
+
+    def publish(self, catalog_bytes: bytes, revocations_bytes: bytes) -> None:
+        self.targets_version += 1
+        self.snapshot_version += 1
+        self.timestamp_version += 1
+
+        expires_targets = datetime.now(timezone.utc) + timedelta(days=60)
+        expires_snapshot = datetime.now(timezone.utc) + timedelta(days=14)
+        expires_timestamp = datetime.now(timezone.utc) + timedelta(days=3)
+
+        cat_tf = TargetFile.from_data("catalog.json", catalog_bytes, ["sha512"])
+        rev_tf = TargetFile.from_data("revocations.json", revocations_bytes, ["sha512"])
+        (self.targets_dir / f"{cat_tf.hashes['sha512']}.catalog.json").write_bytes(catalog_bytes)
+        (self.targets_dir / f"{rev_tf.hashes['sha512']}.revocations.json").write_bytes(revocations_bytes)
+
+        targets = Targets(
+            version=self.targets_version,
+            expires=expires_targets,
+            targets={"catalog.json": cat_tf, "revocations.json": rev_tf},
+        )
+        targets_meta = Metadata(targets)
+        targets_meta.sign(self.targets_signer)
+        targets_bytes = targets_meta.to_bytes()
+        (self.meta_dir / f"{self.targets_version}.targets.json").write_bytes(targets_bytes)
+        (self.meta_dir / "targets.json").write_bytes(targets_bytes)
+
+        snapshot = Snapshot(
+            version=self.snapshot_version,
+            expires=expires_snapshot,
+            meta={
+                "targets.json": MetaFile(
+                    version=self.targets_version,
+                    length=len(targets_bytes),
+                    hashes={"sha512": hashlib.sha512(targets_bytes).hexdigest()},
+                )
+            },
+        )
+        snapshot_meta = Metadata(snapshot)
+        snapshot_meta.sign(self.snapshot_signer)
+        snapshot_bytes = snapshot_meta.to_bytes()
+        (self.meta_dir / f"{self.snapshot_version}.snapshot.json").write_bytes(snapshot_bytes)
+        (self.meta_dir / "snapshot.json").write_bytes(snapshot_bytes)
+
+        timestamp = Timestamp(
+            version=self.timestamp_version,
+            expires=expires_timestamp,
+            snapshot_meta=MetaFile(
+                version=self.snapshot_version,
+                length=len(snapshot_bytes),
+                hashes={"sha512": hashlib.sha512(snapshot_bytes).hexdigest()},
+            ),
+        )
+        timestamp_meta = Metadata(timestamp)
+        timestamp_meta.sign(self.timestamp_signer)
+        (self.meta_dir / "timestamp.json").write_bytes(timestamp_meta.to_bytes())
+
+
+class _SilentHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+def _start_static_server(directory: Path) -> tuple[http.server.ThreadingHTTPServer, str]:
+    handler = functools.partial(_SilentHandler, directory=str(directory))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}"
+
+
+class RegistrySyncPreviewTest(unittest.TestCase):
+    def test_first_sync_update_stale_revision_tamper_and_offline_fallback(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "cache"
+            root_path = base / "1.root.json"
+
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            cat1 = _make_catalog(1, version="1.0.0", release_id=464333270)
+            rev1 = _make_revocations(1)
+            repo.publish(cat1, rev1)
+
+            server, url = _start_static_server(site_dir)
+            try:
+                # 1. First sync succeeds
+                res1 = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                    registry_repo="https://github.com/Lumichera/lumichera_plugin_registry",
+                )
+                self.assertFalse(res1.used_fallback)
+                self.assertEqual(res1.catalog_revision, 1)
+                self.assertEqual(res1.revocations_revision, 1)
+                self.assertEqual(res1.targets_version, 1)
+                self.assertTrue((cache_dir / "tuf-metadata" / "timestamp.json").is_file())
+                self.assertTrue((cache_dir / "state.json").is_file())
+                verify_panel_output(res1.site_dir, expected_catalog_bytes=cat1, expected_revocations_bytes=rev1)
+
+                # 2. Second sync with bumped catalog & revocation revisions updates local snapshot
+                cat2 = _make_catalog(2, version="1.0.1", release_id=464333271)
+                rev2 = _make_revocations(
+                    2,
+                    rules=[
+                        {
+                            "id": "rev-drill-001",
+                            "plugin_id": "example-plugin",
+                            "scope": "version",
+                            "version_range": ">=1.0.0,<1.0.1",
+                            "reason": "撤销演练规则",
+                        }
+                    ],
+                )
+                repo.publish(cat2, rev2)
+                res2 = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                    registry_repo="https://github.com/Lumichera/lumichera_plugin_registry",
+                )
+                self.assertFalse(res2.used_fallback)
+                self.assertEqual(res2.catalog_revision, 2)
+                self.assertEqual(res2.revocations_revision, 2)
+                self.assertEqual(res2.targets_version, 2)
+                self.assertNotEqual(res2.snapshot_id, res1.snapshot_id)
+                verify_panel_output(res2.site_dir, expected_catalog_bytes=cat2, expected_revocations_bytes=rev2)
+
+                # 3. Changed catalog bytes without incrementing revision -> rejected & falls back to snapshot 2
+                cat_stale_rev = _make_catalog(2, version="1.0.2", release_id=464333272)
+                repo.publish(cat_stale_rev, rev2)
+                res_stale = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+                self.assertTrue(res_stale.used_fallback)
+                self.assertEqual(res_stale.snapshot_id, res2.snapshot_id)
+                self.assertIn("revision", res_stale.fallback_reason)
+
+                # 4. Tampered target bytes on server -> TUF rejects & falls back to snapshot 2
+                cat3 = _make_catalog(3, version="1.0.3", release_id=464333273)
+                repo.publish(cat3, rev2)
+                for p in (site_dir / "targets").glob("*.catalog.json"):
+                    p.write_bytes(b'{"tampered": true}')
+                res_tampered = sync_and_build_snapshot(
+                    registry_url=url,
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+                self.assertTrue(res_tampered.used_fallback)
+                self.assertEqual(res_tampered.snapshot_id, res2.snapshot_id)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # 5. Offline server -> CLI sync-preview falls back and prints reason + fallback snapshot
+            stderr_buf = io.StringIO()
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = main([
+                    "sync-preview",
+                    "--registry-url", url,
+                    "--root", str(root_path),
+                    "--cache-dir", str(cache_dir),
+                    "--sync-only",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("回退警告", stderr_buf.getvalue())
+            self.assertIn(res2.snapshot_id, stderr_buf.getvalue())
+
+    def test_first_sync_failure_without_cache_stops_with_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            site_dir = base / "site"
+            cache_dir = base / "empty-cache"
+            root_path = base / "1.root.json"
+            repo = _TestTufRepo(site_dir)
+            root_path.write_bytes(repo.root_bytes)
+
+            with self.assertRaises(RegistrySyncError):
+                sync_and_build_snapshot(
+                    registry_url="http://127.0.0.1:1",
+                    root_path=root_path,
+                    cache_dir=cache_dir,
+                )
+
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                rc = main([
+                    "sync-preview",
+                    "--registry-url", "http://127.0.0.1:1",
+                    "--root", str(root_path),
+                    "--cache-dir", str(cache_dir),
+                    "--sync-only",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("错误", stderr_buf.getvalue())
+
+    def test_offline_cli_commands_do_not_require_tuf_dependency(self):
+        real_import = builtins.__import__
+
+        def _block_tuf(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "tuf" or name.startswith("tuf."):
+                raise ImportError("blocked tuf for stdlib isolation test")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            (base / "cat.json").write_bytes(_make_catalog(1))
+            (base / "rev.json").write_bytes(_make_revocations(1))
+            out = base / "dist"
+            with mock.patch("builtins.__import__", side_effect=_block_tuf):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main([
+                        "build-panel",
+                        "--catalog", str(base / "cat.json"),
+                        "--revocations", str(base / "rev.json"),
+                        "--output-dir", str(out),
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+                hash_buf = io.StringIO()
+                with redirect_stdout(hash_buf):
+                    rc_hash = main(["hash", str(base / "cat.json"), "--json"])
+                self.assertEqual(rc_hash, 0)
+                self.assertIn("sha256", json.loads(hash_buf.getvalue()))
