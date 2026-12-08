@@ -152,7 +152,7 @@ python -m app preview-panel --dir .\dist --port 8080
 | `icons/` | 符合要求的 PNG 图标（如有） |
 | `.nojekyll` | 告诉 GitHub Pages 直接发布这些文件 |
 
-`verify-panel --dir` 可以单独检查生成目录。传入 `--catalog` 和 `--revocations` 时，还会逐字节比对原始目录和撤销清单。通过检查后，把整个 `dist/` 目录一次发布到 GitHub Pages，保留文件的相对位置和 `.nojekyll`。
+`verify-panel --dir` 可以单独检查生成目录。传入 `--catalog` 和 `--revocations` 时，还会逐字节比对原始目录和撤销清单。若要更新官方目录，请按[官方线上面板更新与发布](docs/panel-release.md)更新 Registry 的固定提交，并完成签名部署和线上验收。若部署到自己的 GitHub Pages 站点，可将通过检查的整个 `dist/` 目录一次发布，保留文件的相对位置和 `.nojekyll`。
 
 浏览器下载数据后，会先核对文件大小和 SHA-256，再读取 JSON 并显示网页。计算时优先使用浏览器自带的加密功能（Web Crypto），不可用时改用网页脚本内置的算法。文件缺失、JSON 格式有误或校验值不符时，网页会提示“快照无法确认”（英文界面为 `"Snapshot Unverified"`）并停止渲染目录，且在错误状态下仍可即时切换中英文提示。
 
@@ -424,7 +424,7 @@ After starting the preview server, open the URL printed in the terminal in your 
 | `icons/` | Eligible PNG icons (if any) |
 | `.nojekyll` | Tells GitHub Pages to serve these files as-is |
 
-`verify-panel --dir` can check an output directory on its own; passing `--catalog` and `--revocations` additionally performs a byte-for-byte comparison against the original files. Once verified, deploy the entire `dist/` directory to GitHub Pages together, preserving relative paths and `.nojekyll`.
+`verify-panel --dir` can check an output directory on its own. Passing `--catalog` and `--revocations` additionally performs a byte-for-byte comparison against the original files. To update the official catalog, follow the [production panel release guide (Chinese)](docs/panel-release.md) to update the Registry’s pinned commit, run a signed deployment, and verify the live site. For your own GitHub Pages site, deploy the entire verified `dist/` directory together, preserving relative paths and `.nojekyll`.
 
 After fetching the data files, the browser verifies each file's size and SHA-256 before parsing the JSON and rendering the page. It prefers the browser's built-in Web Crypto API and falls back to a bundled script implementation if Web Crypto is unavailable. If any file is missing, contains invalid JSON, or fails checksum verification, the page displays an unverified-snapshot warning (`"快照无法确认"` / `"Snapshot Unverified"`) and stops rendering the catalog, while still supporting instant language switching on the error notice.
 
