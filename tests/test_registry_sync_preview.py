@@ -291,6 +291,61 @@ def _start_static_server(directory: Path) -> tuple[http.server.ThreadingHTTPServ
 
 
 class RegistrySyncPreviewTest(unittest.TestCase):
+    @contextlib.contextmanager
+    def _mock_file_symlink(self, link: Path, target: Path):
+        real_is_symlink = Path.is_symlink
+        real_resolve = Path.resolve
+
+        def is_symlink(path):
+            return path == link or real_is_symlink(path)
+
+        def resolve(path, strict=False):
+            if path == link:
+                return target
+            return real_resolve(path, strict=strict)
+
+        with mock.patch.object(Path, "is_symlink", new=is_symlink):
+            with mock.patch.object(Path, "resolve", new=resolve):
+                yield
+
+    def test_read_meta_version_accepts_internal_root_symlink(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            meta_dir = Path(temp_dir)
+            history_dir = meta_dir / "root_history"
+            history_dir.mkdir()
+            (history_dir / "1.root.json").write_text(
+                json.dumps({"signed": {"version": 1}}), encoding="utf-8"
+            )
+            root_link = meta_dir / "root.json"
+            with self._mock_file_symlink(root_link, history_dir / "1.root.json"):
+                self.assertEqual(registry_sync._read_meta_version(meta_dir, "root"), 1)
+
+    def test_read_meta_version_rejects_root_symlink_outside_metadata_dir(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base_dir = Path(temp_dir)
+            meta_dir = base_dir / "metadata"
+            meta_dir.mkdir()
+            outside_root = base_dir / "1.root.json"
+            outside_root.write_text(json.dumps({"signed": {"version": 1}}), encoding="utf-8")
+            with self._mock_file_symlink(meta_dir / "root.json", outside_root):
+                with self.assertRaisesRegex(RuntimeError, "链接"):
+                    registry_sync._read_meta_version(meta_dir, "root")
+
+    def test_read_meta_version_rejects_symlinks_for_non_root_roles(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            meta_dir = Path(temp_dir)
+            targets_history = meta_dir / "targets_history"
+            targets_history.mkdir()
+            (targets_history / "1.targets.json").write_text(
+                json.dumps({"signed": {"version": 1}}), encoding="utf-8"
+            )
+            with self._mock_file_symlink(
+                meta_dir / "targets.json",
+                targets_history / "1.targets.json",
+            ):
+                with self.assertRaisesRegex(RuntimeError, "targets.json"):
+                    registry_sync._read_meta_version(meta_dir, "targets")
+
     def test_first_sync_update_stale_revision_tamper_and_offline_fallback(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
