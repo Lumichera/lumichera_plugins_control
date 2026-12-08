@@ -5,6 +5,11 @@
   const CATALOG_FORMAT = "lumichera-registry-catalog/1";
   const REVOCATIONS_FORMAT = "lumichera-registry-revocations/1";
   const PUBLIC_VERIFICATION_FORMAT = "lumichera-verification-public/1";
+  const DEFAULT_SITE_TITLE = "Lumichera 插件目录";
+  const LOCALE_STORAGE_KEY = "lumichera_panel_locale";
+  const THEME_STORAGE_KEY = "lumichera_panel_theme";
+  const SUPPORTED_LOCALES = ["zh-CN", "en"];
+
   const PLUGIN_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
   const PLATFORM_RE = /^[a-z0-9_-]{1,32}$/;
   const SHA1_LOWER_RE = /^[0-9a-f]{40}$/;
@@ -13,24 +18,675 @@
   const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
   const MAX_PACKAGE_BYTES = 512 * 1024 * 1024;
 
-  const TYPE_LABELS = {
-    FaceDetect: "人脸识别 (FaceDetect)",
-    ImageTextToVector: "图文转向量 (ImageTextToVector)",
-    GeoDetect: "地理识别 (GeoDetect)",
-  };
-  const MODE_LABELS = {
-    managed: "托管进程 (managed)",
-    external: "外部服务 (external)",
-  };
-  const SCOPE_LABELS = {
-    plugin: "插件级 (plugin)",
-    version: "版本级 (version)",
-    sha256: "制品摘要级 (sha256)",
+  const VALID_TYPES = new Set(["FaceDetect", "ImageTextToVector", "GeoDetect"]);
+  const VALID_MODES = new Set(["managed", "external"]);
+
+  const MESSAGES = {
+    "zh-CN": {
+      brand: {
+        defaultTitle: "Lumichera 插件目录",
+        subtitle: "静态只读面板",
+        pageTitle: "{title} · {subtitle}",
+      },
+      nav: {
+        ariaLabel: "主导航",
+        catalog: "插件列表",
+        revocations: "撤销清单",
+        repo: "Registry 仓库",
+        pulls: "审批 PR",
+        actions: "Actions 验包",
+      },
+      lang: {
+        ariaLabel: "界面语言",
+        zhCN: "中文",
+        en: "English",
+      },
+      a11y: {
+        skipToContent: "跳到主要内容",
+      },
+      theme: {
+        ariaLabel: "切换浅色/深色模式",
+        toDark: "切换到深色模式",
+        toLight: "切换到浅色模式",
+      },
+      status: {
+        loading: "正在核对同批次公开目录快照…",
+        hint: "日常登记、审批与撤销均在 GitHub 完成；受限审核日志请通过 GitHub 仓库权限查看。",
+        snapshotUnverified: "快照无法确认",
+        footerDesc: "由官方 Registry 发布流程生成的静态只读产物，Lumichera 服务端直接验证签名目录并从 GitHub Release 下载安装包。",
+        footerError: "同批次快照校验失败",
+        footerMeta: "目录修订 #{catRev} · 撤销修订 #{revRev} · 更新时间 {updated}",
+        catalogRevision: "目录修订",
+        revocationsRevision: "撤销修订",
+        catalogUpdatedAt: "目录更新时间",
+        pluginsCount: "已收录插件",
+        versionsCount: "已批准版本",
+        activeRevocations: "生效撤销规则",
+        releasedRevocations: "已解除规则 ID",
+      },
+      loading: {
+        initial: "正在加载并核对同批次目录、撤销清单与公开校验结果…",
+      },
+      types: {
+        FaceDetect: "人脸识别 (FaceDetect)",
+        ImageTextToVector: "图文转向量 (ImageTextToVector)",
+        GeoDetect: "地理识别 (GeoDetect)",
+        unknown: "未知类型",
+      },
+      modes: {
+        managed: "托管进程 (managed)",
+        external: "外部服务 (external)",
+      },
+      scopes: {
+        plugin: "插件级 (plugin)",
+        version: "版本级 (version)",
+        sha256: "制品摘要级 (sha256)",
+      },
+      common: {
+        none: "暂无",
+        notProvided: "未提供",
+        unbounded: "不限",
+        rangeBetween: "{min} ~ {max}",
+        rangeMin: "≥ {min}",
+        rangeMax: "≤ {max}",
+        separator: "、",
+        noVersions: "暂无版本",
+        noArtifacts: "无附件",
+      },
+      catalog: {
+        searchPlaceholder: "搜索插件 ID、名称、仓库、作者或描述…",
+        searchAria: "搜索插件",
+        typeAria: "按能力类型筛选",
+        modeAria: "按运行模式筛选",
+        channelAria: "按版本渠道筛选",
+        revocationAria: "按撤销状态筛选",
+        allTypes: "全部能力类型",
+        typeOptionFaceDetect: "FaceDetect · 人脸识别",
+        typeOptionImageTextToVector: "ImageTextToVector · 图文向量",
+        typeOptionGeoDetect: "GeoDetect · 地理识别",
+        allModes: "全部运行模式",
+        modeOptionManaged: "managed · 托管进程",
+        modeOptionExternal: "external · 外部服务",
+        allChannels: "全部渠道",
+        channelStable: "含正式版",
+        channelPrerelease: "含测试版",
+        allRevocations: "全部撤销状态",
+        revocationActive: "正常未撤销",
+        revocationRevoked: "存在撤销规则",
+        summaryFilteredOne: "匹配 {filtered} / {total} 个插件",
+        summaryFilteredOther: "匹配 {filtered} / {total} 个插件",
+        summaryTotalOne: "共 {total} 个插件",
+        summaryTotalOther: "共 {total} 个插件",
+        resetFilters: "重置筛选",
+        emptyFiltered: "没有符合当前筛选条件的插件。",
+        emptyCatalog: "当前官方目录尚未发布任何插件。",
+      },
+      card: {
+        iconAlt: "{name} 图标",
+        stableVersion: "正式版 {version}",
+        prereleaseVersion: "测试版 {version}",
+        pluginRevoked: "插件已撤销",
+        revocationsCountOne: "含 {count} 条撤销",
+        revocationsCountOther: "含 {count} 条撤销",
+        verifyPass: "验包通过",
+        verifyFail: "验包失败",
+        repo: "仓库",
+        platforms: "平台附件",
+        hostCompat: "宿主兼容",
+        viewVersions: "查看版本与附件",
+        sourceRepo: "源码仓库",
+      },
+      detail: {
+        notFound: "未在当前公开目录中找到插件：{pluginId}",
+        backToList: "返回插件列表",
+        breadcrumbAria: "面包屑导航",
+        author: "作者：{author}",
+        repoBtn: "插件仓库",
+        homepageBtn: "项目主页",
+        fullRevokedAlert: "安全警告：该插件已被插件级撤销，Lumichera 服务端将全面阻断安装与运行。",
+        partialRevokedAlertOne: "注意：该插件存在 {count} 条生效中的撤销规则。",
+        partialRevokedAlertOther: "注意：该插件存在 {count} 条生效中的撤销规则。",
+        revocationItem: "[{id}] {scope} · 目标：{target} · 原因：{reason}",
+        stableGroup: "正式版 ({count})",
+        prereleaseGroup: "测试版 / Pre-release ({count})",
+        noApprovedVersions: "该插件暂无已批准的版本。",
+        revokedBadge: "已撤销",
+        revokedArtifactBadge: "含撤销制品",
+        stableBadge: "正式版",
+        prereleaseBadge: "测试版",
+        versionSidebarSummaryOne: "{mode} · {count} 个附件{publishedSuffix}",
+        versionSidebarSummaryOther: "{mode} · {count} 个附件{publishedSuffix}",
+        versionHeading: "版本 {version}",
+        prereleaseNotice: "测试版（需显式选版安装）",
+        versionRevoked: "当前版本已撤销",
+        versionHasRevokedArtifacts: "含已撤销制品",
+        mode: "运行模式",
+        gitTag: "Git Tag",
+        publishedAt: "批准 / 发布时间",
+        commitSha: "Commit SHA",
+        releaseId: "GitHub Release ID",
+        protocolVersion: "协议版本",
+        viewRelease: "查看 GitHub Release",
+        viewPr: "查看审批 PR",
+        viewActions: "查看 Actions 校验日志",
+        artifactsHeading: "平台附件与宿主兼容范围",
+        verificationHeading: "公开校验结果",
+      },
+      artifactsTable: {
+        ariaLabel: "平台附件与宿主兼容范围",
+        colFile: "附件文件名",
+        colPlatform: "平台",
+        colHostRange: "宿主兼容范围",
+        colSize: "体积",
+        colSha256: "SHA-256",
+        colStatus: "状态",
+        colDownload: "下载",
+        assetId: "Asset #{assetId}",
+        copy: "复制",
+        copied: "已复制",
+        copyFailed: "复制失败",
+        revokedWithIds: "已撤销 ({ids})",
+        available: "可用",
+        download: "Release 下载",
+      },
+      verification: {
+        missing: "当前目录快照未附带与该版本签名制品匹配的公开校验摘要。",
+        viewFullActions: "前往 GitHub Actions 查看完整日志",
+        iconEligible: "合规 PNG ({width}×{height}, {size})",
+        iconFallback: "未提供合规 PNG，已自动回退占位图",
+        staticPassed: "静态验包通过",
+        staticFailedOne: "静态验包未通过 ({count} 项错误)",
+        staticFailedOther: "静态验包未通过 ({count} 项错误)",
+        ruleVersion: "规则版本 {version}",
+        checkedAt: "校验时间 {time}",
+        iconCheck: "静态图标检查",
+        warningCountLabel: "公开告警数",
+        warningCountValueOne: "{count} 条",
+        warningCountValueOther: "{count} 条",
+        tableAriaLabel: "公开验包制品明细",
+        colFile: "附件",
+        colPackageRoot: "包根",
+        colEntryCount: "条目数",
+        colUncompressed: "解压体积",
+        colUnixExecBit: "Unix 执行位",
+        colErrorsWarnings: "错误 / 告警",
+        colResult: "结果",
+        packageRootFlat: "(根平铺)",
+        notApplicable: "不适用",
+        execBitSet: "已设置 (0o111)",
+        execBitUnset: "未设置",
+        pass: "通过",
+        fail: "失败",
+        disclaimer: "说明：公开页面仅展示经签名制品身份核对的公开静态校验摘要，安装包内 check_args 预检由 Lumichera 服务端在安装阶段执行，受限审核日志请在 GitHub Actions 查看。",
+      },
+      revocations: {
+        title: "官方撤销清单",
+        summary: "撤销清单修订 #{revision} · 更新时间 {updated} · 生效规则 {activeCount} 条 · 显式解除 {releasedCount} 条。规则解除仅来自签名目标 releases 中的显式 ID，历史撤销持久化由 Lumichera 服务端负责。",
+        activeHeading: "生效中的撤销规则 ({count})",
+        emptyActive: "当前无生效中的撤销规则。",
+        tableAriaLabel: "生效中的撤销规则",
+        colRuleId: "规则 ID",
+        colPluginId: "插件 ID",
+        colScope: "层级",
+        colTarget: "作用范围 / 目标摘要",
+        colStatus: "状态",
+        colReason: "公开原因",
+        activeBadge: "生效中",
+        targetAllVersions: "全部版本",
+        liftedHeading: "已显式解除的规则 ID ({count})",
+        liftedTag: "已解除 · {id}",
+        emptyLifted: "当前签名撤销目标中无显式解除的规则 ID。",
+      },
+      error: {
+        heading: "快照无法确认：",
+        stopHint: "为避免在部署切换或撤销清单损坏时展示误导性的安全状态，面板已停止渲染目录内容。请刷新页面或检查同批次静态产物完整性。",
+        fallbackRaw: "{detail}",
+        codes: {
+          MISSING_BOUND_FIELD: "制品 {file} 缺少必填字段 {key}",
+          INVALID_BOUND_SEMVER: "制品 {file} 的 {key} 必须是发布 SemVer 或无界值",
+          INVALID_ARTIFACT_FILE: "制品记录缺少有效的 file",
+          ARTIFACT_URL_MISMATCH: "制品 {file} 的 download_url 与 GitHub Release 不一致",
+          INVALID_ARTIFACT_IDENTITY: "制品 {file} 的身份字段无效",
+          MISSING_ARTIFACT_PLATFORM: "制品 {file} 缺少有效的 os 或 arch",
+          INVALID_ARTIFACT_PLATFORM: "制品 {file} 的平台无效",
+          INVALID_ARTIFACT_ANY_ARCH: "制品 {file} 的平台组合无效 ({os}/{arch})",
+          MANAGED_OS_ANY: "托管模式制品 {file} 不允许 os=any",
+          ARTIFACT_BOUND_ORDER: "制品 {file} 的宿主版本下界大于上界",
+          PLUGIN_NOT_OBJECT: "插件记录必须是 JSON 对象",
+          INVALID_PLUGIN_ID_OR_REPO: "插件记录缺少有效的 plugin_id 或 repo",
+          INVALID_PLUGIN_METADATA: "插件 {pluginId} 缺少有效的 type、name 或 versions",
+          INVALID_VERSION_RECORD: "插件 {pluginId} 的版本记录含有无效的 version、channel 或 mode",
+          DUPLICATE_VERSION: "插件 {pluginId} 包含重复版本 {version}",
+          INVALID_VERSION_RELEASE: "插件 {pluginId} 版本 {version} 的发布身份或制品无效",
+          DUPLICATE_ARTIFACT_FILE: "插件 {pluginId} 版本 {version} 包含重复制品 {file}",
+          OVERLAPPING_ARTIFACT_RANGES: "插件 {pluginId} 版本 {version} 平台 {os}/{arch} 存在宿主版本区间交叠",
+          CATALOG_NOT_OBJECT: "catalog.json 根节点必须是 JSON 对象",
+          CATALOG_INVALID_FORMAT: "catalog.json 的 format 无效（预期 {format}）",
+          CATALOG_INVALID_SCHEMA: "catalog.json 的 schema_version 必须为整数 1",
+          CATALOG_INVALID_REVISION: "catalog.json 的 revision 必须是正整数",
+          CATALOG_EMPTY_PLUGINS: "catalog.json 的 plugins 必须是非空数组",
+          REVOCATIONS_NOT_OBJECT: "revocations.json 根节点必须是 JSON 对象",
+          REVOCATIONS_INVALID_FORMAT: "revocations.json 的 format 无效（预期 {format}）",
+          REVOCATIONS_INVALID_SCHEMA: "revocations.json 的 schema_version 必须为整数 1",
+          REVOCATIONS_INVALID_REVISION: "revocations.json 的 revision 必须是正整数",
+          REVOCATIONS_INVALID_RULES: "revocations.json 缺少有效的 rules 数组",
+          REVOCATIONS_INVALID_RELEASES: "revocations.json 缺少有效的 releases 数组",
+          REVOCATIONS_INVALID_RELEASE_ID: "revocations.json 的 releases 包含无效的规则 ID",
+          REVOCATIONS_DUPLICATE_RELEASE_ID: "撤销清单包含重复解除 ID: {relId}",
+          REVOCATIONS_RULE_NOT_OBJECT: "revocations.json 的 rules 包含非对象条目",
+          REVOCATIONS_RULE_MISSING_ID: "撤销规则缺少有效的 id",
+          REVOCATIONS_DUPLICATE_RULE_ID: "撤销清单包含重复规则 ID: {ruleId}",
+          REVOCATIONS_RULE_CONFLICT: "规则 ID {ruleId} 同时存在于 rules 与 releases",
+          REVOCATIONS_RULE_INVALID_PLUGIN_OR_REASON: "撤销规则 {ruleId} 缺少有效的 plugin_id 或 reason",
+          REVOCATIONS_RULE_INVALID_SCOPE: "撤销规则 {ruleId} 的 scope 无效: {scope}",
+          REVOCATIONS_RULE_INVALID_VRANGE_TYPE: "撤销规则 {ruleId} 的 version_range 必须是字符串",
+          REVOCATIONS_RULE_INVALID_SHA_TYPE: "撤销规则 {ruleId} 的 sha256 必须是字符串",
+          REVOCATIONS_PLUGIN_SCOPE_EXTRA: "撤销规则 {ruleId} (scope=plugin) 不得填写 version_range 或 sha256",
+          REVOCATIONS_VERSION_SCOPE_RANGE: "撤销规则 {ruleId} 的 version_range 无效",
+          REVOCATIONS_VERSION_SCOPE_SHA: "撤销规则 {ruleId} (scope=version) 不得填写 sha256",
+          REVOCATIONS_SHA_SCOPE_SHA: "撤销规则 {ruleId} 的 sha256 无效",
+          REVOCATIONS_SHA_SCOPE_RANGE: "撤销规则 {ruleId} 的附加 version_range 无效",
+          FETCH_MISSING_URL: "缺少 {label} 的下载地址配置",
+          FETCH_MISSING_INTEGRITY: "panel-config.json 缺少 {label} 的同批次 SHA-256 摘要或字节长度",
+          FETCH_NETWORK_ERROR: "无法抓取 {label}: {detail}",
+          FETCH_HTTP_ERROR: "无法加载 {label} (HTTP {status})",
+          FETCH_SIZE_MISMATCH: "{label} 字节长度与同批次清单不符（实际 {actual} != 预期 {expected}），可能跨越了不同部署批次",
+          FETCH_SHA256_MISMATCH: "{label} 摘要校验失败（可能跨越了不同部署批次或文件已损坏）",
+          FETCH_JSON_PARSE_ERROR: "解析 {label} JSON 失败: {detail}",
+          CONFIG_HTTP_ERROR: "无法加载 panel-config.json (HTTP {status})",
+          CONFIG_MISSING_INTEGRITY: "panel-config.json 缺少同批次完整性摘要 (integrity)",
+          PANEL_META_INVALID: "panel-meta.json 格式无效",
+          VERIFICATIONS_INVALID: "verifications.json 格式或目录修订无效",
+          VERIFICATION_ITEM_INVALID: "verifications.json 含无效的公开验包摘要",
+          VERIFICATION_DUPLICATE: "verifications.json 包含重复的公开验包摘要: {verKey}",
+          CATALOG_DUPLICATE_PLUGIN_ID: "catalog.json 包含重复的 plugin_id: {pluginId}",
+        },
+      },
+    },
+    en: {
+      brand: {
+        defaultTitle: "Lumichera Plugin Catalog",
+        subtitle: "Static Read-Only Panel",
+        pageTitle: "{title} · {subtitle}",
+      },
+      nav: {
+        ariaLabel: "Main navigation",
+        catalog: "Plugins",
+        revocations: "Revocations",
+        repo: "Registry Repo",
+        pulls: "Approval PRs",
+        actions: "Actions Checks",
+      },
+      lang: {
+        ariaLabel: "Interface language",
+        zhCN: "中文",
+        en: "English",
+      },
+      a11y: {
+        skipToContent: "Skip to main content",
+      },
+      theme: {
+        ariaLabel: "Toggle light or dark mode",
+        toDark: "Switch to dark mode",
+        toLight: "Switch to light mode",
+      },
+      status: {
+        loading: "Verifying same-batch public catalog snapshot…",
+        hint: "Plugin registration, release approval, and revocations are managed on GitHub; restricted audit logs are available via repository permissions.",
+        snapshotUnverified: "Snapshot Unverified",
+        footerDesc: "Static read-only output generated by the official Registry release workflow. Lumichera service verifies signed catalogs directly and downloads packages from GitHub Releases.",
+        footerError: "Same-batch snapshot verification failed",
+        footerMeta: "Catalog Rev #{catRev} · Revocations Rev #{revRev} · Updated {updated}",
+        catalogRevision: "Catalog Rev",
+        revocationsRevision: "Revocations Rev",
+        catalogUpdatedAt: "Catalog Updated",
+        pluginsCount: "Plugins",
+        versionsCount: "Approved Versions",
+        activeRevocations: "Active Revocations",
+        releasedRevocations: "Lifted Rule IDs",
+      },
+      loading: {
+        initial: "Loading and verifying same-batch catalog, revocation list, and public verification results…",
+      },
+      types: {
+        FaceDetect: "Face Detection (FaceDetect)",
+        ImageTextToVector: "Image/Text Embedding (ImageTextToVector)",
+        GeoDetect: "Geo Detection (GeoDetect)",
+        unknown: "Unknown Type",
+      },
+      modes: {
+        managed: "Managed Process (managed)",
+        external: "External Service (external)",
+      },
+      scopes: {
+        plugin: "Plugin (plugin)",
+        version: "Version (version)",
+        sha256: "Artifact SHA-256 (sha256)",
+      },
+      common: {
+        none: "None",
+        notProvided: "Not provided",
+        unbounded: "Any",
+        rangeBetween: "{min} – {max}",
+        rangeMin: "≥ {min}",
+        rangeMax: "≤ {max}",
+        separator: ", ",
+        noVersions: "No versions",
+        noArtifacts: "No artifacts",
+      },
+      catalog: {
+        searchPlaceholder: "Search plugin ID, name, repo, author, or description…",
+        searchAria: "Search plugins",
+        typeAria: "Filter by capability type",
+        modeAria: "Filter by execution mode",
+        channelAria: "Filter by release channel",
+        revocationAria: "Filter by revocation status",
+        allTypes: "All Capabilities",
+        typeOptionFaceDetect: "FaceDetect · Face Detection",
+        typeOptionImageTextToVector: "ImageTextToVector · Image/Text Vector",
+        typeOptionGeoDetect: "GeoDetect · Geo Detection",
+        allModes: "All Modes",
+        modeOptionManaged: "managed · Managed Process",
+        modeOptionExternal: "external · External Service",
+        allChannels: "All Channels",
+        channelStable: "Has Stable",
+        channelPrerelease: "Has Prerelease",
+        allRevocations: "All Revocation States",
+        revocationActive: "Active (Not Revoked)",
+        revocationRevoked: "Has Revocations",
+        summaryFilteredOne: "Showing {filtered} of {total} plugin",
+        summaryFilteredOther: "Showing {filtered} of {total} plugins",
+        summaryTotalOne: "{total} plugin",
+        summaryTotalOther: "{total} plugins",
+        resetFilters: "Reset Filters",
+        emptyFiltered: "No plugins match the current filters.",
+        emptyCatalog: "No plugins have been published to the official catalog yet.",
+      },
+      card: {
+        iconAlt: "{name} icon",
+        stableVersion: "Stable {version}",
+        prereleaseVersion: "Prerelease {version}",
+        pluginRevoked: "Plugin Revoked",
+        revocationsCountOne: "{count} Revocation",
+        revocationsCountOther: "{count} Revocations",
+        verifyPass: "Verified",
+        verifyFail: "Check Failed",
+        repo: "Repository",
+        platforms: "Platforms",
+        hostCompat: "Host Compatibility",
+        viewVersions: "Versions & Artifacts",
+        sourceRepo: "Source Repo",
+      },
+      detail: {
+        notFound: "Plugin not found in the current public catalog: {pluginId}",
+        backToList: "Back to Plugins",
+        breadcrumbAria: "Breadcrumb",
+        author: "Author: {author}",
+        repoBtn: "Plugin Repo",
+        homepageBtn: "Homepage",
+        fullRevokedAlert: "Security Warning: This plugin is revoked at the plugin level. Lumichera service blocks installation and execution.",
+        partialRevokedAlertOne: "Notice: This plugin has {count} active revocation rule.",
+        partialRevokedAlertOther: "Notice: This plugin has {count} active revocation rules.",
+        revocationItem: "[{id}] {scope} · Target: {target} · Reason: {reason}",
+        stableGroup: "Stable ({count})",
+        prereleaseGroup: "Prerelease ({count})",
+        noApprovedVersions: "This plugin has no approved versions yet.",
+        revokedBadge: "Revoked",
+        revokedArtifactBadge: "Revoked Artifact",
+        stableBadge: "Stable",
+        prereleaseBadge: "Prerelease",
+        versionSidebarSummaryOne: "{mode} · {count} artifact{publishedSuffix}",
+        versionSidebarSummaryOther: "{mode} · {count} artifacts{publishedSuffix}",
+        versionHeading: "Version {version}",
+        prereleaseNotice: "Prerelease (Explicit Selection Required)",
+        versionRevoked: "Version Revoked",
+        versionHasRevokedArtifacts: "Contains Revoked Artifact",
+        mode: "Execution Mode",
+        gitTag: "Git Tag",
+        publishedAt: "Approved / Published",
+        commitSha: "Commit SHA",
+        releaseId: "GitHub Release ID",
+        protocolVersion: "Protocol Version",
+        viewRelease: "GitHub Release",
+        viewPr: "Approval PR",
+        viewActions: "Actions Verification Log",
+        artifactsHeading: "Platform Artifacts & Host Compatibility",
+        verificationHeading: "Public Verification Results",
+      },
+      artifactsTable: {
+        ariaLabel: "Platform artifacts and host compatibility",
+        colFile: "Artifact File",
+        colPlatform: "Platform",
+        colHostRange: "Host Compatibility",
+        colSize: "Size",
+        colSha256: "SHA-256",
+        colStatus: "Status",
+        colDownload: "Download",
+        assetId: "Asset #{assetId}",
+        copy: "Copy",
+        copied: "Copied",
+        copyFailed: "Failed",
+        revokedWithIds: "Revoked ({ids})",
+        available: "Available",
+        download: "Download",
+      },
+      verification: {
+        missing: "No matching public verification summary is attached for this version's signed artifacts in the current snapshot.",
+        viewFullActions: "View Full Logs in GitHub Actions",
+        iconEligible: "Valid PNG ({width}×{height}, {size})",
+        iconFallback: "No valid PNG provided; using fallback placeholder",
+        staticPassed: "Static Checks Passed",
+        staticFailedOne: "Static Checks Failed ({count} error)",
+        staticFailedOther: "Static Checks Failed ({count} errors)",
+        ruleVersion: "Rule {version}",
+        checkedAt: "Checked {time}",
+        iconCheck: "Static Icon Check",
+        warningCountLabel: "Public Warnings",
+        warningCountValueOne: "{count} warning",
+        warningCountValueOther: "{count} warnings",
+        tableAriaLabel: "Public verification artifact details",
+        colFile: "Artifact",
+        colPackageRoot: "Package Root",
+        colEntryCount: "Entries",
+        colUncompressed: "Uncompressed Size",
+        colUnixExecBit: "Unix Exec Bit",
+        colErrorsWarnings: "Errors / Warnings",
+        colResult: "Result",
+        packageRootFlat: "(Archive root)",
+        notApplicable: "N/A",
+        execBitSet: "Set (0o111)",
+        execBitUnset: "Not set",
+        pass: "Pass",
+        fail: "Fail",
+        disclaimer: "Note: Public pages display only static verification summaries corroborated against signed artifact identities. In-package check_args preflight runs on the Lumichera service during installation; restricted audit logs are in GitHub Actions.",
+      },
+      revocations: {
+        title: "Official Revocation List",
+        summary: "Revocations Rev #{revision} · Updated {updated} · {activeCount} active rule(s) · {releasedCount} lifted ID(s). Rule lifting comes exclusively from explicit IDs in signed target releases; historical revocation persistence is enforced by Lumichera service.",
+        activeHeading: "Active Revocation Rules ({count})",
+        emptyActive: "No active revocation rules.",
+        tableAriaLabel: "Active revocation rules",
+        colRuleId: "Rule ID",
+        colPluginId: "Plugin ID",
+        colScope: "Scope",
+        colTarget: "Target / Digest",
+        colStatus: "Status",
+        colReason: "Public Reason",
+        activeBadge: "Active",
+        targetAllVersions: "All versions",
+        liftedHeading: "Explicitly Lifted Rule IDs ({count})",
+        liftedTag: "Lifted · {id}",
+        emptyLifted: "No explicitly lifted rule IDs in the current signed revocation target.",
+      },
+      error: {
+        heading: "Snapshot Unverified: ",
+        stopHint: "To avoid displaying misleading security states during deployment transitions or revocation list corruption, the panel has stopped rendering the catalog. Refresh the page or inspect same-batch static asset integrity.",
+        fallbackRaw: "{detail}",
+        codes: {
+          MISSING_BOUND_FIELD: "Artifact {file} is missing required field {key}",
+          INVALID_BOUND_SEMVER: "Artifact {file} field {key} must be a release SemVer or unbounded",
+          INVALID_ARTIFACT_FILE: "Artifact record is missing a valid file",
+          ARTIFACT_URL_MISMATCH: "Artifact {file} download_url does not match its GitHub Release",
+          INVALID_ARTIFACT_IDENTITY: "Artifact {file} has invalid identity fields",
+          MISSING_ARTIFACT_PLATFORM: "Artifact {file} is missing valid os or arch",
+          INVALID_ARTIFACT_PLATFORM: "Artifact {file} has an invalid platform",
+          INVALID_ARTIFACT_ANY_ARCH: "Artifact {file} has an invalid platform combination ({os}/{arch})",
+          MANAGED_OS_ANY: "Managed-mode artifact {file} cannot use os=any",
+          ARTIFACT_BOUND_ORDER: "Artifact {file} min_service_version exceeds max_service_version",
+          PLUGIN_NOT_OBJECT: "Plugin record must be a JSON object",
+          INVALID_PLUGIN_ID_OR_REPO: "Plugin record is missing a valid plugin_id or repo",
+          INVALID_PLUGIN_METADATA: "Plugin {pluginId} is missing valid type, name, or versions",
+          INVALID_VERSION_RECORD: "Version record in plugin {pluginId} has invalid version, channel, or mode",
+          DUPLICATE_VERSION: "Plugin {pluginId} contains duplicate version {version}",
+          INVALID_VERSION_RELEASE: "Plugin {pluginId} version {version} has invalid release identity or artifacts",
+          DUPLICATE_ARTIFACT_FILE: "Plugin {pluginId} version {version} contains duplicate artifact {file}",
+          OVERLAPPING_ARTIFACT_RANGES: "Plugin {pluginId} version {version} platform {os}/{arch} has overlapping host version ranges",
+          CATALOG_NOT_OBJECT: "catalog.json root must be a JSON object",
+          CATALOG_INVALID_FORMAT: "catalog.json has invalid format (expected {format})",
+          CATALOG_INVALID_SCHEMA: "catalog.json schema_version must be integer 1",
+          CATALOG_INVALID_REVISION: "catalog.json revision must be a positive integer",
+          CATALOG_EMPTY_PLUGINS: "catalog.json plugins must be a non-empty array",
+          REVOCATIONS_NOT_OBJECT: "revocations.json root must be a JSON object",
+          REVOCATIONS_INVALID_FORMAT: "revocations.json has invalid format (expected {format})",
+          REVOCATIONS_INVALID_SCHEMA: "revocations.json schema_version must be integer 1",
+          REVOCATIONS_INVALID_REVISION: "revocations.json revision must be a positive integer",
+          REVOCATIONS_INVALID_RULES: "revocations.json is missing a valid rules array",
+          REVOCATIONS_INVALID_RELEASES: "revocations.json is missing a valid releases array",
+          REVOCATIONS_INVALID_RELEASE_ID: "revocations.json releases contains an invalid rule ID",
+          REVOCATIONS_DUPLICATE_RELEASE_ID: "Revocation list contains duplicate lifted ID: {relId}",
+          REVOCATIONS_RULE_NOT_OBJECT: "revocations.json rules contains a non-object entry",
+          REVOCATIONS_RULE_MISSING_ID: "Revocation rule is missing a valid id",
+          REVOCATIONS_DUPLICATE_RULE_ID: "Revocation list contains duplicate rule ID: {ruleId}",
+          REVOCATIONS_RULE_CONFLICT: "Rule ID {ruleId} appears in both rules and releases",
+          REVOCATIONS_RULE_INVALID_PLUGIN_OR_REASON: "Revocation rule {ruleId} is missing a valid plugin_id or reason",
+          REVOCATIONS_RULE_INVALID_SCOPE: "Revocation rule {ruleId} has invalid scope: {scope}",
+          REVOCATIONS_RULE_INVALID_VRANGE_TYPE: "Revocation rule {ruleId} version_range must be a string",
+          REVOCATIONS_RULE_INVALID_SHA_TYPE: "Revocation rule {ruleId} sha256 must be a string",
+          REVOCATIONS_PLUGIN_SCOPE_EXTRA: "Revocation rule {ruleId} (scope=plugin) must not set version_range or sha256",
+          REVOCATIONS_VERSION_SCOPE_RANGE: "Revocation rule {ruleId} has invalid version_range",
+          REVOCATIONS_VERSION_SCOPE_SHA: "Revocation rule {ruleId} (scope=version) must not set sha256",
+          REVOCATIONS_SHA_SCOPE_SHA: "Revocation rule {ruleId} has invalid sha256",
+          REVOCATIONS_SHA_SCOPE_RANGE: "Revocation rule {ruleId} has invalid version_range",
+          FETCH_MISSING_URL: "Missing download URL configuration for {label}",
+          FETCH_MISSING_INTEGRITY: "panel-config.json is missing same-batch SHA-256 or byte size for {label}",
+          FETCH_NETWORK_ERROR: "Failed to fetch {label}: {detail}",
+          FETCH_HTTP_ERROR: "Failed to load {label} (HTTP {status})",
+          FETCH_SIZE_MISMATCH: "{label} byte length mismatch against same-batch manifest (actual {actual} != expected {expected}); deployment batches may be mixed",
+          FETCH_SHA256_MISMATCH: "{label} digest verification failed (mixed deployment batch or file corruption)",
+          FETCH_JSON_PARSE_ERROR: "Failed to parse {label} JSON: {detail}",
+          CONFIG_HTTP_ERROR: "Failed to load panel-config.json (HTTP {status})",
+          CONFIG_MISSING_INTEGRITY: "panel-config.json is missing same-batch integrity digests",
+          PANEL_META_INVALID: "panel-meta.json has invalid format",
+          VERIFICATIONS_INVALID: "verifications.json has invalid format or catalog revision",
+          VERIFICATION_ITEM_INVALID: "verifications.json contains an invalid public verification summary",
+          VERIFICATION_DUPLICATE: "verifications.json contains duplicate verification summary: {verKey}",
+          CATALOG_DUPLICATE_PLUGIN_ID: "catalog.json contains duplicate plugin_id: {pluginId}",
+        },
+      },
+    },
   };
 
+  class LocalizedError extends Error {
+    constructor(code, params = {}) {
+      super(code);
+      this.name = "LocalizedError";
+      this.code = code;
+      this.params = params;
+    }
+  }
+
+  function readStoredLocale() {
+    try {
+      const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+      if (SUPPORTED_LOCALES.includes(saved)) return saved;
+    } catch (_) {
+      // Storage may be disabled in private browsing or sandboxed iframes
+    }
+    return "zh-CN";
+  }
+
+  function writeStoredLocale(locale) {
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch (_) {
+      // Ignore storage failures; current-page state still switches
+    }
+  }
+
+  const THEME_COLORS = {
+    light: "#fafafa",
+    dark: "#121212",
+  };
+
+  function detectPreferredTheme() {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") return saved;
+    } catch (_) {
+      // Storage may be disabled in private browsing or sandboxed iframes
+    }
+    const attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "light" || attr === "dark") return attr;
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      return "dark";
+    }
+    return "light";
+  }
+
+  function applyTheme(theme) {
+    state.theme = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const meta = document.getElementById("theme-color-meta");
+    if (meta) meta.setAttribute("content", THEME_COLORS[state.theme]);
+    const toggle = document.getElementById("theme-toggle");
+    if (toggle) {
+      const isDark = state.theme === "dark";
+      toggle.setAttribute("aria-pressed", isDark ? "true" : "false");
+      toggle.setAttribute("aria-label", isDark ? t("theme.toLight") : t("theme.toDark"));
+      toggle.setAttribute("title", isDark ? t("theme.toLight") : t("theme.toDark"));
+    }
+  }
+
+  function setTheme(theme) {
+    applyTheme(theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, state.theme);
+    } catch (_) {
+      // Ignore storage failures; current-page state still switches
+    }
+  }
+
+  function bindThemeToggle() {
+    const toggle = document.getElementById("theme-toggle");
+    if (!toggle || toggle.dataset.bound) return;
+    toggle.dataset.bound = "1";
+    toggle.addEventListener("click", () => {
+      setTheme(state.theme === "dark" ? "light" : "dark");
+    });
+  }
+
+  function bindScrollElevation() {
+    let frame = 0;
+    const sync = () => {
+      frame = 0;
+      document.body.classList.toggle("scrolled", window.scrollY > 0);
+    };
+    sync();
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (frame) return;
+        frame = window.requestAnimationFrame(sync);
+      },
+      { passive: true }
+    );
+  }
+
   const state = {
+    locale: readStoredLocale(),
+    theme: detectPreferredTheme(),
     config: {
-      site_title: "Lumichera 插件目录",
+      site_title: DEFAULT_SITE_TITLE,
       registry_repo: "",
       catalog_url: "./data/catalog.json",
       revocations_url: "./data/revocations.json",
@@ -43,7 +699,7 @@
     revocations: null,
     panelMeta: null,
     verifications: new Map(),
-    snapshotError: "",
+    snapshotError: null,
     filters: {
       q: "",
       type: "",
@@ -52,6 +708,138 @@
       revocation: "",
     },
   };
+
+  function getMessage(path, locale = state.locale) {
+    const dict = MESSAGES[locale] || MESSAGES["zh-CN"];
+    const parts = path.split(".");
+    let cur = dict;
+    for (const part of parts) {
+      if (cur && typeof cur === "object" && Object.hasOwn(cur, part)) {
+        cur = cur[part];
+      } else {
+        return null;
+      }
+    }
+    return typeof cur === "string" ? cur : null;
+  }
+
+  function t(path, params = {}) {
+    const template = getMessage(path, state.locale) ?? getMessage(path, "zh-CN") ?? path;
+    return template.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key) =>
+      Object.hasOwn(params, key) && params[key] !== undefined && params[key] !== null
+        ? String(params[key])
+        : ""
+    );
+  }
+
+  function tCount(oneKey, otherKey, count, params = {}) {
+    return t(Number(count) === 1 ? oneKey : otherKey, { count, ...params });
+  }
+
+  function typeLabel(type) {
+    return VALID_TYPES.has(type) ? t(`types.${type}`) : type || t("types.unknown");
+  }
+
+  function modeLabel(mode) {
+    return VALID_MODES.has(mode) ? t(`modes.${mode}`) : mode;
+  }
+
+  function scopeLabel(scope) {
+    return VALID_SCOPES.has(scope) ? t(`scopes.${scope}`) : scope;
+  }
+
+  function getEffectiveSiteTitle() {
+    const raw = typeof state.config.site_title === "string" ? state.config.site_title.trim() : "";
+    if (!raw || raw === DEFAULT_SITE_TITLE) {
+      return t("brand.defaultTitle");
+    }
+    return state.config.site_title;
+  }
+
+  function formatSnapshotError(errInfo) {
+    if (!errInfo) return "";
+    if (errInfo.code && getMessage(`error.codes.${errInfo.code}`)) {
+      return t(`error.codes.${errInfo.code}`, errInfo.params || {});
+    }
+    return errInfo.rawMessage || t("status.snapshotUnverified");
+  }
+
+  function applyStaticLocale() {
+    document.documentElement.lang = state.locale;
+
+    const effectiveTitle = getEffectiveSiteTitle();
+    const subtitle = t("brand.subtitle");
+    document.title = t("brand.pageTitle", { title: effectiveTitle, subtitle });
+
+    const brand = document.getElementById("brand-title");
+    if (brand) brand.textContent = effectiveTitle;
+    const brandBadge = document.getElementById("brand-badge");
+    if (brandBadge) brandBadge.textContent = subtitle;
+
+    const headerNav = document.getElementById("header-nav");
+    if (headerNav) headerNav.setAttribute("aria-label", t("nav.ariaLabel"));
+    const catalogNav = document.querySelector('.header-nav .nav-link[data-nav="catalog"]');
+    if (catalogNav) catalogNav.textContent = t("nav.catalog");
+    const revNav = document.querySelector('.header-nav .nav-link[data-nav="revocations"]');
+    if (revNav) revNav.textContent = t("nav.revocations");
+
+    const ghRepo = document.getElementById("gh-repo-link");
+    if (ghRepo) ghRepo.textContent = t("nav.repo");
+    const ghPulls = document.getElementById("gh-pulls-link");
+    if (ghPulls) ghPulls.textContent = t("nav.pulls");
+    const ghActions = document.getElementById("gh-actions-link");
+    if (ghActions) ghActions.textContent = t("nav.actions");
+
+    const langSwitch = document.getElementById("lang-switch");
+    if (langSwitch) {
+      langSwitch.setAttribute("aria-label", t("lang.ariaLabel"));
+      langSwitch.querySelectorAll(".lang-btn[data-lang]").forEach((btn) => {
+        const btnLang = btn.getAttribute("data-lang");
+        const active = btnLang === state.locale;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+        if (btnLang === "zh-CN") btn.textContent = t("lang.zhCN");
+        if (btnLang === "en") btn.textContent = t("lang.en");
+      });
+    }
+
+    const skipLink = document.querySelector(".skip-link");
+    if (skipLink) skipLink.textContent = t("a11y.skipToContent");
+
+    applyTheme(state.theme);
+
+    const statusHint = document.getElementById("status-hint");
+    if (statusHint) statusHint.textContent = t("status.hint");
+    const statusLoading = document.getElementById("status-loading-text");
+    if (statusLoading) statusLoading.textContent = t("status.loading");
+
+    const initialLoading = document.getElementById("initial-loading-box");
+    if (initialLoading) initialLoading.textContent = t("loading.initial");
+
+    const footerDesc = document.getElementById("footer-desc");
+    if (footerDesc) footerDesc.textContent = t("status.footerDesc");
+  }
+
+  function setLocale(nextLocale) {
+    if (!SUPPORTED_LOCALES.includes(nextLocale) || nextLocale === state.locale) return;
+    state.locale = nextLocale;
+    writeStoredLocale(nextLocale);
+    applyStaticLocale();
+    renderStatusStrip();
+    renderRoute();
+  }
+
+  function bindLanguageSwitch() {
+    const langSwitch = document.getElementById("lang-switch");
+    if (!langSwitch || langSwitch.dataset.bound) return;
+    langSwitch.dataset.bound = "1";
+    langSwitch.addEventListener("click", (e) => {
+      const btn = e.target.closest(".lang-btn[data-lang]");
+      if (!btn) return;
+      const targetLang = btn.getAttribute("data-lang");
+      if (targetLang) setLocale(targetLang);
+    });
+  }
 
   function el(tag, attrs = {}, children = []) {
     const node = document.createElement(tag);
@@ -77,6 +865,83 @@
       }
     }
     return node;
+  }
+
+  function renderResponsiveTable({ idPrefix, ariaLabel, columns, rows }) {
+    const headerCells = columns.map((col, idx) =>
+      el("th", {
+        id: `${idPrefix}-col-${idx}`,
+        scope: "col",
+        role: "columnheader",
+        text: col,
+      })
+    );
+    const bodyRows = rows.map((cells) =>
+      el(
+        "tr",
+        { role: "row" },
+        cells.map((cellContent, idx) => {
+          const colLabel = columns[idx] || "";
+          const valueChildren = Array.isArray(cellContent) ? cellContent : [cellContent];
+          return el(
+            "td",
+            {
+              role: "cell",
+              headers: `${idPrefix}-col-${idx}`,
+              "data-label": colLabel,
+            },
+            [
+              el("span", { class: "cell-label", "aria-hidden": "true", text: colLabel }),
+              el("div", { class: "cell-value" }, valueChildren),
+            ]
+          );
+        })
+      )
+    );
+    return el("div", { class: "table-wrap" }, [
+      el("table", { class: "responsive-table", role: "table", "aria-label": ariaLabel }, [
+        el("thead", { role: "rowgroup" }, [el("tr", { role: "row" }, headerCells)]),
+        el("tbody", { role: "rowgroup" }, bodyRows),
+      ]),
+    ]);
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        // Fallback below
+      }
+    }
+    const previousActive = document.activeElement;
+    let textarea = null;
+    try {
+      textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.top = "-9999px";
+      textarea.style.left = "-9999px";
+      document.body.appendChild(textarea);
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+      return Boolean(document.execCommand("copy"));
+    } catch (_) {
+      return false;
+    } finally {
+      if (textarea && textarea.parentNode) {
+        textarea.parentNode.removeChild(textarea);
+      }
+      if (previousActive && typeof previousActive.focus === "function" && previousActive.isConnected) {
+        try {
+          previousActive.focus({ preventScroll: true });
+        } catch (_) {
+          previousActive.focus();
+        }
+      }
+    }
   }
 
   // 纯 JS SHA-256 兜底实现（确保在非 HTTPS / 非 localhost 环境下也能严格核对同批次摘要）
@@ -210,7 +1075,7 @@
     const img = el("img", {
       class: `plugin-icon ${extraClass}`.trim(),
       src,
-      alt: `${plugin.name || plugin.plugin_id || "插件"} 图标`,
+      alt: t("card.iconAlt", { name: plugin.name || plugin.plugin_id }),
       loading: "lazy",
     });
     img.addEventListener("error", () => {
@@ -238,17 +1103,32 @@
   function formatRange(minVer, maxVer) {
     const lo = minVer === null || minVer === undefined ? "" : String(minVer).trim();
     const hi = maxVer === null || maxVer === undefined ? "" : String(maxVer).trim();
-    if (!lo && !hi) return "不限";
-    if (lo && hi) return `${lo} ~ ${hi}`;
-    if (lo) return `≥ ${lo}`;
-    return `≤ ${hi}`;
+    if (!lo && !hi) return t("common.unbounded");
+    if (lo && hi) return t("common.rangeBetween", { min: lo, max: hi });
+    if (lo) return t("common.rangeMin", { min: lo });
+    return t("common.rangeMax", { max: hi });
   }
 
   function formatTime(raw) {
-    if (!raw) return "未提供";
+    if (!raw) return t("common.notProvided");
     const d = new Date(raw);
     if (Number.isNaN(d.getTime())) return String(raw);
-    return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+    try {
+      const locale = state.locale === "en" ? "en-US" : "zh-CN";
+      const formatted = new Intl.DateTimeFormat(locale, {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+        timeZone: "UTC",
+      }).format(d);
+      return `${formatted} UTC`;
+    } catch (_) {
+      return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+    }
   }
 
   function parseReleaseSemVer(raw) {
@@ -349,12 +1229,12 @@
 
   function normalizeBoundValue(art, key) {
     if (!Object.prototype.hasOwnProperty.call(art, key)) {
-      throw new Error(`制品 ${art.file || "(未知)"} 缺少必填字段 ${key}`);
+      throw new LocalizedError("MISSING_BOUND_FIELD", { file: art.file || "(unknown)", key });
     }
     const raw = art[key];
     if (raw === null || raw === "") return "";
     if (!parseReleaseSemVer(raw)) {
-      throw new Error(`制品 ${art.file} 的 ${key} 必须是发布 SemVer 或无界值`);
+      throw new LocalizedError("INVALID_BOUND_SEMVER", { file: art.file, key });
     }
     return raw;
   }
@@ -372,38 +1252,38 @@
   function normalizeArtifact(art, repo, version, mode) {
     if (!art || typeof art.file !== "string" || art.file !== art.file.trim() ||
         /[\\/:\x00]/.test(art.file) || art.file.includes("..") || !art.file.toLowerCase().endsWith(".zip")) {
-      throw new Error("制品记录缺少有效的 file");
+      throw new LocalizedError("INVALID_ARTIFACT_FILE");
     }
     const releasePath = `/${repo}/releases/download/v${version}/`;
     const quotedFile = encodeURIComponent(art.file).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
     const urlMatch = typeof art.download_url === "string" && !/\s/.test(art.download_url) &&
       /^https:\/\/github\.com(\/[^?#]*)$/i.exec(art.download_url);
     if (!urlMatch || (urlMatch[1] !== releasePath + art.file && urlMatch[1] !== releasePath + quotedFile)) {
-      throw new Error(`制品 ${art.file} 的 download_url 与 GitHub Release 不一致`);
+      throw new LocalizedError("ARTIFACT_URL_MISMATCH", { file: art.file });
     }
     if (!Number.isSafeInteger(art.asset_id) || art.asset_id < 1 ||
         !Number.isSafeInteger(art.size) || art.size < 1 || art.size > MAX_PACKAGE_BYTES ||
         typeof art.sha256 !== "string" || !SHA256_LOWER_RE.test(art.sha256)) {
-      throw new Error(`制品 ${art.file} 的身份字段无效`);
+      throw new LocalizedError("INVALID_ARTIFACT_IDENTITY", { file: art.file });
     }
     if (typeof art.os !== "string" || typeof art.arch !== "string") {
-      throw new Error(`制品 ${art.file} 缺少有效的 os 或 arch`);
+      throw new LocalizedError("MISSING_ARTIFACT_PLATFORM", { file: art.file });
     }
     const os = art.os.trim().toLowerCase();
     const arch = art.arch.trim().toLowerCase();
     if (!PLATFORM_RE.test(os) || !PLATFORM_RE.test(arch)) {
-      throw new Error(`制品 ${art.file} 的平台无效`);
+      throw new LocalizedError("INVALID_ARTIFACT_PLATFORM", { file: art.file });
     }
     if (os === "any" && arch !== "any") {
-      throw new Error(`制品 ${art.file} 的平台组合无效 (${os}/${arch})`);
+      throw new LocalizedError("INVALID_ARTIFACT_ANY_ARCH", { file: art.file, os, arch });
     }
     if (mode === "managed" && os === "any") {
-      throw new Error(`托管模式制品 ${art.file} 不允许 os=any`);
+      throw new LocalizedError("MANAGED_OS_ANY", { file: art.file });
     }
     const minService = normalizeBoundValue(art, "min_service_version");
     const maxService = normalizeBoundValue(art, "max_service_version");
     if (minService && maxService && compareSemVerAsc(parseReleaseSemVer(minService), parseReleaseSemVer(maxService)) > 0) {
-      throw new Error(`制品 ${art.file} 的宿主版本下界大于上界`);
+      throw new LocalizedError("ARTIFACT_BOUND_ORDER", { file: art.file });
     }
     return {
       ...art,
@@ -421,45 +1301,50 @@
 
   function normalizePlugin(raw) {
     if (!raw || typeof raw !== "object") {
-      throw new Error("插件记录必须是 JSON 对象");
+      throw new LocalizedError("PLUGIN_NOT_OBJECT");
     }
     const { plugin_id: pluginId, repo, type, name } = raw;
     if (!isValidPluginId(pluginId) || !isValidRepoSlug(repo)) {
-      throw new Error("插件记录缺少有效的 plugin_id 或 repo");
+      throw new LocalizedError("INVALID_PLUGIN_ID_OR_REPO");
     }
-    if (typeof type !== "string" || !Object.hasOwn(TYPE_LABELS, type) ||
+    if (typeof type !== "string" || !VALID_TYPES.has(type) ||
         typeof name !== "string" || !name.trim() || !Array.isArray(raw.versions)) {
-      throw new Error(`插件 ${pluginId} 缺少有效的 type、name 或 versions`);
+      throw new LocalizedError("INVALID_PLUGIN_METADATA", { pluginId });
     }
     const seenVersions = new Set();
     const versions = raw.versions.map((v) => {
       const semver = parseReleaseSemVer(v?.version);
       const expectedChannel = semver?.pre.length ? "prerelease" : "stable";
-      if (!semver || v.channel !== expectedChannel || typeof v.mode !== "string" || !Object.hasOwn(MODE_LABELS, v.mode)) {
-        throw new Error(`插件 ${pluginId} 的版本记录含有无效的 version、channel 或 mode`);
+      if (!semver || v.channel !== expectedChannel || typeof v.mode !== "string" || !VALID_MODES.has(v.mode)) {
+        throw new LocalizedError("INVALID_VERSION_RECORD", { pluginId });
       }
       if (seenVersions.has(v.version)) {
-        throw new Error(`插件 ${pluginId} 包含重复版本 ${v.version}`);
+        throw new LocalizedError("DUPLICATE_VERSION", { pluginId, version: v.version });
       }
       seenVersions.add(v.version);
       if (typeof v.commit_sha !== "string" || !SHA1_LOWER_RE.test(v.commit_sha) ||
           !Number.isSafeInteger(v.release_id) || v.release_id < 1 ||
           !Array.isArray(v.artifacts) || v.artifacts.length === 0) {
-        throw new Error(`插件 ${pluginId} 版本 ${v.version} 的发布身份或制品无效`);
+        throw new LocalizedError("INVALID_VERSION_RELEASE", { pluginId, version: v.version });
       }
       const seenFiles = new Set();
       const platformBuckets = new Map();
       const artifacts = v.artifacts.map((artifact) => {
         const normalized = normalizeArtifact(artifact, repo, v.version, v.mode);
         if (seenFiles.has(normalized.file)) {
-          throw new Error(`插件 ${pluginId} 版本 ${v.version} 包含重复制品 ${normalized.file}`);
+          throw new LocalizedError("DUPLICATE_ARTIFACT_FILE", { pluginId, version: v.version, file: normalized.file });
         }
         seenFiles.add(normalized.file);
         const bucketKey = `${normalized.os}/${normalized.arch}`;
         const bucket = platformBuckets.get(bucketKey) || [];
         for (const existing of bucket) {
           if (rangesOverlap(existing.min_service_version, existing.max_service_version, normalized.min_service_version, normalized.max_service_version)) {
-            throw new Error(`插件 ${pluginId} 版本 ${v.version} 平台 ${bucketKey} 存在宿主版本区间交叠`);
+            throw new LocalizedError("OVERLAPPING_ARTIFACT_RANGES", {
+              pluginId,
+              version: v.version,
+              os: normalized.os,
+              arch: normalized.arch,
+            });
           }
         }
         bucket.push(normalized);
@@ -500,97 +1385,97 @@
 
   function validateCatalogDocument(raw) {
     if (!raw || typeof raw !== "object") {
-      throw new Error("catalog.json 根节点必须是 JSON 对象");
+      throw new LocalizedError("CATALOG_NOT_OBJECT");
     }
     if (raw.format !== CATALOG_FORMAT) {
-      throw new Error(`catalog.json 的 format 无效（预期 ${CATALOG_FORMAT}）`);
+      throw new LocalizedError("CATALOG_INVALID_FORMAT", { format: CATALOG_FORMAT });
     }
     if (!Number.isInteger(raw.schema_version) || raw.schema_version !== 1) {
-      throw new Error("catalog.json 的 schema_version 必须为整数 1");
+      throw new LocalizedError("CATALOG_INVALID_SCHEMA");
     }
     if (!Number.isInteger(raw.revision) || raw.revision < 1) {
-      throw new Error("catalog.json 的 revision 必须是正整数");
+      throw new LocalizedError("CATALOG_INVALID_REVISION");
     }
     if (!Array.isArray(raw.plugins) || raw.plugins.length === 0) {
-      throw new Error("catalog.json 的 plugins 必须是非空数组");
+      throw new LocalizedError("CATALOG_EMPTY_PLUGINS");
     }
   }
 
   function validateRevocationsDocument(raw) {
     if (!raw || typeof raw !== "object") {
-      throw new Error("revocations.json 根节点必须是 JSON 对象");
+      throw new LocalizedError("REVOCATIONS_NOT_OBJECT");
     }
     if (raw.format !== REVOCATIONS_FORMAT) {
-      throw new Error(`revocations.json 的 format 无效（预期 ${REVOCATIONS_FORMAT}）`);
+      throw new LocalizedError("REVOCATIONS_INVALID_FORMAT", { format: REVOCATIONS_FORMAT });
     }
     if (!Number.isInteger(raw.schema_version) || raw.schema_version !== 1) {
-      throw new Error("revocations.json 的 schema_version 必须为整数 1");
+      throw new LocalizedError("REVOCATIONS_INVALID_SCHEMA");
     }
     if (!Number.isInteger(raw.revision) || raw.revision < 1) {
-      throw new Error("revocations.json 的 revision 必须是正整数");
+      throw new LocalizedError("REVOCATIONS_INVALID_REVISION");
     }
     if (!Array.isArray(raw.rules)) {
-      throw new Error("revocations.json 缺少有效的 rules 数组");
+      throw new LocalizedError("REVOCATIONS_INVALID_RULES");
     }
     if (!Array.isArray(raw.releases)) {
-      throw new Error("revocations.json 缺少有效的 releases 数组");
+      throw new LocalizedError("REVOCATIONS_INVALID_RELEASES");
     }
     const releasedIds = new Set();
     for (const relId of raw.releases) {
       if (typeof relId !== "string" || !relId || relId !== relId.trim()) {
-        throw new Error("revocations.json 的 releases 包含无效的规则 ID");
+        throw new LocalizedError("REVOCATIONS_INVALID_RELEASE_ID");
       }
       if (releasedIds.has(relId)) {
-        throw new Error(`撤销清单包含重复解除 ID: ${relId}`);
+        throw new LocalizedError("REVOCATIONS_DUPLICATE_RELEASE_ID", { relId });
       }
       releasedIds.add(relId);
     }
     const seenIds = new Set();
     for (const rule of raw.rules) {
       if (!rule || typeof rule !== "object") {
-        throw new Error("revocations.json 的 rules 包含非对象条目");
+        throw new LocalizedError("REVOCATIONS_RULE_NOT_OBJECT");
       }
       if (typeof rule.id !== "string" || !rule.id || rule.id !== rule.id.trim()) {
-        throw new Error("撤销规则缺少有效的 id");
+        throw new LocalizedError("REVOCATIONS_RULE_MISSING_ID");
       }
       if (seenIds.has(rule.id)) {
-        throw new Error(`撤销清单包含重复规则 ID: ${rule.id}`);
+        throw new LocalizedError("REVOCATIONS_DUPLICATE_RULE_ID", { ruleId: rule.id });
       }
       if (releasedIds.has(rule.id)) {
-        throw new Error(`规则 ID ${rule.id} 同时存在于 rules 与 releases`);
+        throw new LocalizedError("REVOCATIONS_RULE_CONFLICT", { ruleId: rule.id });
       }
       seenIds.add(rule.id);
       if (!isValidPluginId(rule.plugin_id) || typeof rule.reason !== "string" || !rule.reason.trim()) {
-        throw new Error(`撤销规则 ${rule.id} 缺少有效的 plugin_id 或 reason`);
+        throw new LocalizedError("REVOCATIONS_RULE_INVALID_PLUGIN_OR_REASON", { ruleId: rule.id });
       }
       if (!VALID_SCOPES.has(rule.scope)) {
-        throw new Error(`撤销规则 ${rule.id} 的 scope 无效: ${rule.scope}`);
+        throw new LocalizedError("REVOCATIONS_RULE_INVALID_SCOPE", { ruleId: rule.id, scope: rule.scope });
       }
       if (rule.version_range !== undefined && rule.version_range !== null && typeof rule.version_range !== "string") {
-        throw new Error(`撤销规则 ${rule.id} 的 version_range 必须是字符串`);
+        throw new LocalizedError("REVOCATIONS_RULE_INVALID_VRANGE_TYPE", { ruleId: rule.id });
       }
       if (rule.sha256 !== undefined && rule.sha256 !== null && typeof rule.sha256 !== "string") {
-        throw new Error(`撤销规则 ${rule.id} 的 sha256 必须是字符串`);
+        throw new LocalizedError("REVOCATIONS_RULE_INVALID_SHA_TYPE", { ruleId: rule.id });
       }
       const vrange = (rule.version_range || "").trim();
       const shaVal = rule.sha256 || "";
       if (rule.scope === "plugin") {
         if (vrange || shaVal) {
-          throw new Error(`撤销规则 ${rule.id} (scope=plugin) 不得填写 version_range 或 sha256`);
+          throw new LocalizedError("REVOCATIONS_PLUGIN_SCOPE_EXTRA", { ruleId: rule.id });
         }
       } else if (rule.scope === "version") {
         if (!vrange || !parseVersionRangeExpr(vrange)) {
-          throw new Error(`撤销规则 ${rule.id} 的 version_range 无效`);
+          throw new LocalizedError("REVOCATIONS_VERSION_SCOPE_RANGE", { ruleId: rule.id });
         }
         if (shaVal) {
-          throw new Error(`撤销规则 ${rule.id} (scope=version) 不得填写 sha256`);
+          throw new LocalizedError("REVOCATIONS_VERSION_SCOPE_SHA", { ruleId: rule.id });
         }
       } else if (rule.scope === "sha256") {
         if (!SHA256_LOWER_RE.test(shaVal)) {
-          throw new Error(`撤销规则 ${rule.id} 的 sha256 无效`);
+          throw new LocalizedError("REVOCATIONS_SHA_SCOPE_SHA", { ruleId: rule.id });
         }
         if (vrange && !parseVersionRangeExpr(vrange)) {
-          throw new Error(`撤销规则 ${rule.id} 的附加 version_range 无效`);
+          throw new LocalizedError("REVOCATIONS_SHA_SCOPE_RANGE", { ruleId: rule.id });
         }
       }
     }
@@ -650,7 +1535,7 @@
   }
 
   function formatRuleTarget(rule) {
-    if (rule.scope === "plugin") return "全部版本";
+    if (rule.scope === "plugin") return t("revocations.targetAllVersions");
     if (rule.scope === "version") return rule.version_range || "-";
     if (rule.scope === "sha256") {
       const shaText = rule.sha256 ? `SHA-256: ${rule.sha256.slice(0, 16)}…` : "-";
@@ -683,16 +1568,24 @@
   function renderStatusStrip() {
     const metrics = document.getElementById("status-metrics");
     const footerMeta = document.getElementById("footer-snapshot-meta");
-    metrics.replaceChildren();
+    if (!metrics || !footerMeta) return;
+
     if (state.snapshotError) {
-      metrics.appendChild(
-        el("span", { class: "badge badge-danger", text: "快照无法确认" })
+      metrics.replaceChildren(
+        el("span", { class: "badge badge-danger", text: t("status.snapshotUnverified") })
       );
-      footerMeta.textContent = "同批次快照校验失败";
+      footerMeta.textContent = t("status.footerError");
       return;
     }
-    if (!state.catalog || !state.revocations) return;
+    if (!state.catalog || !state.revocations) {
+      metrics.replaceChildren(
+        el("span", { id: "status-loading-text", text: t("status.loading") })
+      );
+      footerMeta.textContent = "";
+      return;
+    }
 
+    metrics.replaceChildren();
     const plugins = state.catalog.plugins || [];
     const totalVersions = plugins.reduce((acc, p) => acc + p.versions.length, 0);
     const activeRevCount = getActiveRevocations().length;
@@ -703,23 +1596,23 @@
     const updated = formatTime(updatedRaw);
 
     const items = [
-      ["目录修订", `#${catRev}`],
-      ["撤销修订", `#${revRev}`],
-      ["目录更新时间", updated],
-      ["已收录插件", `${plugins.length}`],
-      ["已批准版本", `${totalVersions}`],
-      ["生效撤销规则", `${activeRevCount}`],
-      ["已解除规则 ID", `${releasedCount}`],
+      [t("status.catalogRevision"), `#${catRev}`],
+      [t("status.revocationsRevision"), `#${revRev}`],
+      [t("status.catalogUpdatedAt"), updated],
+      [t("status.pluginsCount"), `${plugins.length}`],
+      [t("status.versionsCount"), `${totalVersions}`],
+      [t("status.activeRevocations"), `${activeRevCount}`],
+      [t("status.releasedRevocations"), `${releasedCount}`],
     ];
     for (const [label, val] of items) {
       metrics.appendChild(
         el("span", { class: "metric-item" }, [
-          `${label}：`,
+          `${label}: `,
           el("strong", { text: val }),
         ])
       );
     }
-    footerMeta.textContent = `目录修订 #${catRev} · 撤销修订 #${revRev} · 更新时间 ${updated}`;
+    footerMeta.textContent = t("status.footerMeta", { catRev, revRev, updated });
   }
 
   function renderExternalButton(label, rawUrl, extraClass = "") {
@@ -745,90 +1638,121 @@
   }
 
   function summarizeHostRange(versionObj) {
-    if (!versionObj || !versionObj.artifacts.length) return "无附件";
+    if (!versionObj || !versionObj.artifacts.length) return t("common.noArtifacts");
     const labels = Array.from(
       new Set(versionObj.artifacts.map((a) => formatRange(a.min_service_version, a.max_service_version)))
     );
     return labels.join(" / ");
   }
 
-  function renderCatalogView(root) {
+  function hasActiveFilters() {
+    const f = state.filters;
+    return Boolean(f.q || f.type || f.mode || f.channel || f.revocation);
+  }
+
+  function resetAllFilters(root) {
+    state.filters = {
+      q: "",
+      type: "",
+      mode: "",
+      channel: "",
+      revocation: "",
+    };
+    renderCatalogView(root, { focusSearch: true });
+  }
+
+  function renderCatalogView(root, options = {}) {
     const plugins = state.catalog.plugins || [];
+    const listWrap = el("div");
+    const searchInput = el("input", {
+      type: "search",
+      class: "field-input field-input--search",
+      placeholder: t("catalog.searchPlaceholder"),
+      "aria-label": t("catalog.searchAria"),
+      value: state.filters.q,
+      onInput: (e) => {
+        state.filters.q = e.target.value;
+        renderCatalogListOnly(listWrap, plugins, root);
+      },
+    });
+
     const toolbar = el("div", { class: "toolbar" }, [
-      el("input", {
-        type: "search",
-        placeholder: "搜索插件 ID、名称、仓库、作者或描述…",
-        value: state.filters.q,
-        onInput: (e) => {
-          state.filters.q = e.target.value;
-          renderCatalogListOnly(listWrap, plugins);
-        },
-      }),
+      searchInput,
       buildSelect(
         [
-          ["", "全部能力类型"],
-          ["FaceDetect", "FaceDetect · 人脸识别"],
-          ["ImageTextToVector", "ImageTextToVector · 图文向量"],
-          ["GeoDetect", "GeoDetect · 地理识别"],
+          ["", t("catalog.allTypes")],
+          ["FaceDetect", t("catalog.typeOptionFaceDetect")],
+          ["ImageTextToVector", t("catalog.typeOptionImageTextToVector")],
+          ["GeoDetect", t("catalog.typeOptionGeoDetect")],
         ],
         state.filters.type,
+        t("catalog.typeAria"),
         (val) => {
           state.filters.type = val;
-          renderCatalogListOnly(listWrap, plugins);
+          renderCatalogListOnly(listWrap, plugins, root);
         }
       ),
       buildSelect(
         [
-          ["", "全部运行模式"],
-          ["managed", "managed · 托管进程"],
-          ["external", "external · 外部服务"],
+          ["", t("catalog.allModes")],
+          ["managed", t("catalog.modeOptionManaged")],
+          ["external", t("catalog.modeOptionExternal")],
         ],
         state.filters.mode,
+        t("catalog.modeAria"),
         (val) => {
           state.filters.mode = val;
-          renderCatalogListOnly(listWrap, plugins);
+          renderCatalogListOnly(listWrap, plugins, root);
         }
       ),
       buildSelect(
         [
-          ["", "全部渠道"],
-          ["stable", "含正式版"],
-          ["prerelease", "含测试版"],
+          ["", t("catalog.allChannels")],
+          ["stable", t("catalog.channelStable")],
+          ["prerelease", t("catalog.channelPrerelease")],
         ],
         state.filters.channel,
+        t("catalog.channelAria"),
         (val) => {
           state.filters.channel = val;
-          renderCatalogListOnly(listWrap, plugins);
+          renderCatalogListOnly(listWrap, plugins, root);
         }
       ),
       buildSelect(
         [
-          ["", "全部撤销状态"],
-          ["active", "正常未撤销"],
-          ["revoked", "存在撤销规则"],
+          ["", t("catalog.allRevocations")],
+          ["active", t("catalog.revocationActive")],
+          ["revoked", t("catalog.revocationRevoked")],
         ],
         state.filters.revocation,
+        t("catalog.revocationAria"),
         (val) => {
           state.filters.revocation = val;
-          renderCatalogListOnly(listWrap, plugins);
+          renderCatalogListOnly(listWrap, plugins, root);
         }
       ),
     ]);
 
-    const listWrap = el("div");
-    renderCatalogListOnly(listWrap, plugins);
+    renderCatalogListOnly(listWrap, plugins, root);
     root.replaceChildren(toolbar, listWrap);
+    if (options.focusSearch) {
+      searchInput.focus();
+    }
   }
 
-  function buildSelect(options, current, onChange) {
+  function buildSelect(options, current, ariaLabel, onChange) {
     return el(
       "select",
-      { onChange: (e) => onChange(e.target.value) },
+      {
+        class: "field-input",
+        "aria-label": ariaLabel,
+        onChange: (e) => onChange(e.target.value),
+      },
       options.map(([value, label]) => el("option", { value, text: label, selected: value === current }))
     );
   }
 
-  function renderCatalogListOnly(container, plugins) {
+  function renderCatalogListOnly(container, plugins, root) {
     const q = state.filters.q.trim().toLowerCase();
     const filtered = plugins.filter((p) => {
       if (q) {
@@ -847,12 +1771,43 @@
       return true;
     });
 
+    const filtersActive = hasActiveFilters();
+    const summaryText = filtersActive
+      ? tCount("catalog.summaryFilteredOne", "catalog.summaryFilteredOther", plugins.length, {
+          filtered: filtered.length,
+          total: plugins.length,
+        })
+      : tCount("catalog.summaryTotalOne", "catalog.summaryTotalOther", plugins.length, {
+          total: plugins.length,
+        });
+    const summaryBar = el("div", { class: "catalog-summary" }, [
+      el("span", { class: "catalog-summary-count", text: summaryText }),
+      filtersActive
+        ? el("button", {
+            type: "button",
+            class: "btn btn-xs",
+            text: t("catalog.resetFilters"),
+            onClick: () => resetAllFilters(root),
+          })
+        : null,
+    ]);
+
     if (!filtered.length) {
       container.replaceChildren(
-        el("div", {
-          class: "empty-box",
-          text: plugins.length ? "没有符合当前筛选条件的插件。" : "当前官方目录尚未发布任何插件。",
-        })
+        summaryBar,
+        el("div", { class: "empty-box" }, [
+          el("p", {
+            text: plugins.length ? t("catalog.emptyFiltered") : t("catalog.emptyCatalog"),
+          }),
+          filtersActive && plugins.length
+            ? el("button", {
+                type: "button",
+                class: "btn",
+                text: t("catalog.resetFilters"),
+                onClick: () => resetAllFilters(root),
+              })
+            : null,
+        ])
       );
       return;
     }
@@ -862,7 +1817,7 @@
       { class: "plugin-grid" },
       filtered.map((plugin) => renderPluginCard(plugin))
     );
-    container.replaceChildren(grid);
+    container.replaceChildren(summaryBar, grid);
   }
 
   function renderPluginCard(plugin) {
@@ -875,27 +1830,32 @@
     const verCheck = primaryVer ? getVerification(plugin.plugin_id, primaryVer.version) : null;
 
     const badges = [
-      el("span", { class: "badge badge-primary", text: plugin.type || "未知类型" }),
+      el("span", { class: "badge badge-primary", text: plugin.type || t("types.unknown") }),
       ...(plugin.modes.length
         ? plugin.modes.map((m) => el("span", { class: "badge badge-neutral", text: m }))
-        : [el("span", { class: "badge badge-neutral", text: "暂无版本" })]),
+        : [el("span", { class: "badge badge-neutral", text: t("common.noVersions") })]),
     ];
     if (latestStable) {
-      badges.push(el("span", { class: "badge badge-success", text: `正式版 ${latestStable.version}` }));
+      badges.push(el("span", { class: "badge badge-success", text: t("card.stableVersion", { version: latestStable.version }) }));
     }
     if (latestPre) {
-      badges.push(el("span", { class: "badge badge-purple", text: `测试版 ${latestPre.version}` }));
+      badges.push(el("span", { class: "badge badge-purple", text: t("card.prereleaseVersion", { version: latestPre.version }) }));
     }
     if (fullyRevoked) {
-      badges.push(el("span", { class: "badge badge-danger", text: "插件已撤销" }));
+      badges.push(el("span", { class: "badge badge-danger", text: t("card.pluginRevoked") }));
     } else if (revRules.length > 0) {
-      badges.push(el("span", { class: "badge badge-warn", text: `含 ${revRules.length} 条撤销` }));
+      badges.push(
+        el("span", {
+          class: "badge badge-warn",
+          text: tCount("card.revocationsCountOne", "card.revocationsCountOther", revRules.length),
+        })
+      );
     }
     if (verCheck) {
       badges.push(
         el("span", {
           class: verCheck.ok ? "badge badge-success" : "badge badge-danger",
-          text: verCheck.ok ? "验包通过" : "验包失败",
+          text: verCheck.ok ? t("card.verifyPass") : t("card.verifyFail"),
         })
       );
     }
@@ -904,7 +1864,7 @@
       ? `#/plugin/${encodeURIComponent(plugin.plugin_id)}/${encodeURIComponent(primaryVer.version)}`
       : `#/plugin/${encodeURIComponent(plugin.plugin_id)}`;
 
-    const repoBtn = renderExternalButton("源码仓库", plugin.repo_url, "btn-xs");
+    const repoBtn = renderExternalButton(t("card.sourceRepo"), plugin.repo_url, "btn-xs");
 
     return el("article", { class: "card plugin-card", "data-plugin-id": plugin.plugin_id }, [
       el("div", { class: "plugin-card-head" }, [
@@ -922,15 +1882,15 @@
       }),
       el("div", { class: "badge-row" }, badges),
       el("dl", { class: "meta-list" }, [
-        el("dt", { text: "仓库" }),
+        el("dt", { text: t("card.repo") }),
         el("dd", { class: "mono", text: plugin.repo }),
-        el("dt", { text: "平台附件" }),
-        el("dd", { text: platforms.length ? platforms.join("、") : "暂无" }),
-        el("dt", { text: "宿主兼容" }),
+        el("dt", { text: t("card.platforms") }),
+        el("dd", { text: platforms.length ? platforms.join(t("common.separator")) : t("common.none") }),
+        el("dt", { text: t("card.hostCompat") }),
         el("dd", { text: summarizeHostRange(primaryVer) }),
       ]),
       el("div", { class: "card-footer" }, [
-        el("a", { class: "btn btn-primary btn-xs", href: detailHash, text: "查看版本与附件" }),
+        el("a", { class: "btn btn-primary btn-xs", href: detailHash, text: t("card.viewVersions") }),
         repoBtn,
       ]),
     ]);
@@ -941,8 +1901,8 @@
     if (!plugin) {
       root.replaceChildren(
         el("div", { class: "empty-box" }, [
-          el("p", { text: `未在当前公开目录中找到插件：${pluginId}` }),
-          el("a", { class: "btn", href: "#/", text: "返回插件列表" }),
+          el("p", { text: t("detail.notFound", { pluginId }) }),
+          el("a", { class: "btn", href: "#/", text: t("detail.backToList") }),
         ])
       );
       return;
@@ -957,11 +1917,11 @@
     const stableVersions = plugin.versions.filter((v) => !v.prerelease);
     const preVersions = plugin.versions.filter((v) => v.prerelease);
 
-    const breadcrumb = el("div", { class: "breadcrumb" }, [
-      el("a", { href: "#/", text: "插件列表" }),
-      el("span", { text: "/" }),
+    const breadcrumb = el("nav", { class: "breadcrumb", "aria-label": t("detail.breadcrumbAria") }, [
+      el("a", { href: "#/", text: t("nav.catalog") }),
+      el("span", { "aria-hidden": "true", text: "/" }),
       el("span", { text: plugin.plugin_id }),
-      selected ? el("span", { text: "/" }) : null,
+      selected ? el("span", { "aria-hidden": "true", text: "/" }) : null,
       selected ? el("span", { text: selected.version }) : null,
     ]);
 
@@ -970,35 +1930,41 @@
       el("div", { class: "detail-hero-body" }, [
         el("h1", { text: plugin.name }),
         el("div", { class: "plugin-id", text: `${plugin.plugin_id} · ${plugin.repo}` }),
-        plugin.description ? el("p", { text: plugin.description }) : null,
-        el("div", { class: "badge-row" }, [
-          el("span", { class: "badge badge-primary", text: TYPE_LABELS[plugin.type] || plugin.type }),
+        plugin.description ? el("p", { class: "detail-hero-desc", text: plugin.description }) : null,
+        el("div", { class: "badge-row badge-row--spaced" }, [
+          el("span", { class: "badge badge-primary", text: typeLabel(plugin.type) }),
           ...plugin.modes.map((m) =>
-            el("span", { class: "badge badge-neutral", text: MODE_LABELS[m] || m })
+            el("span", { class: "badge badge-neutral", text: modeLabel(m) })
           ),
-          plugin.author ? el("span", { class: "badge badge-neutral", text: `作者：${plugin.author}` }) : null,
+          plugin.author ? el("span", { class: "badge badge-neutral", text: t("detail.author", { author: plugin.author }) }) : null,
         ]),
         el("div", { class: "action-links" }, [
-          renderExternalButton("插件仓库", plugin.repo_url),
-          renderExternalButton("项目主页", plugin.homepage),
+          renderExternalButton(t("detail.repoBtn"), plugin.repo_url),
+          renderExternalButton(t("detail.homepageBtn"), plugin.homepage),
         ]),
       ]),
     ]);
 
     const pluginRevs = matchPluginRevocations(plugin.plugin_id);
+    const fullyRevoked = isPluginFullyRevoked(plugin.plugin_id);
     const pluginAlert = pluginRevs.length
-      ? el("div", { class: isPluginFullyRevoked(plugin.plugin_id) ? "alert alert-danger" : "alert alert-warn" }, [
+      ? el("div", { class: fullyRevoked ? "alert alert-danger" : "alert alert-warn" }, [
           el("strong", {
-            text: isPluginFullyRevoked(plugin.plugin_id)
-              ? "安全警告：该插件已被插件级撤销，Lumichera 服务端将全面阻断安装与运行。"
-              : `注意：该插件存在 ${pluginRevs.length} 条生效中的撤销规则。`,
+            text: fullyRevoked
+              ? t("detail.fullRevokedAlert")
+              : tCount("detail.partialRevokedAlertOne", "detail.partialRevokedAlertOther", pluginRevs.length),
           }),
           el(
             "ul",
             {},
             pluginRevs.map((r) =>
               el("li", {
-                text: `[${r.id}] ${SCOPE_LABELS[r.scope] || r.scope} · 目标：${formatRuleTarget(r)} · 原因：${r.reason || "未提供"}`,
+                text: t("detail.revocationItem", {
+                  id: r.id,
+                  scope: scopeLabel(r.scope),
+                  target: formatRuleTarget(r),
+                  reason: r.reason || t("common.notProvided"),
+                }),
               })
             )
           ),
@@ -1006,23 +1972,23 @@
       : null;
 
     const sidebar = el("aside", { class: "card" }, [
-      el("div", { class: "version-group-title", text: `正式版 (${stableVersions.length})` }),
+      el("div", { class: "version-group-title", text: t("detail.stableGroup", { count: stableVersions.length }) }),
       renderVersionSidebarList(plugin.plugin_id, stableVersions, selected),
-      el("div", { class: "version-group-title", text: `测试版 / Pre-release (${preVersions.length})` }),
+      el("div", { class: "version-group-title", text: t("detail.prereleaseGroup", { count: preVersions.length }) }),
       renderVersionSidebarList(plugin.plugin_id, preVersions, selected),
     ]);
 
     const mainCol = selected
       ? renderVersionDetailCard(plugin, selected)
-      : el("div", { class: "card empty-box", text: "该插件暂无已批准的版本。" });
+      : el("div", { class: "card empty-box", text: t("detail.noApprovedVersions") });
 
     const layout = el("div", { class: "detail-layout" }, [sidebar, mainCol]);
-    root.replaceChildren(breadcrumb, hero, pluginAlert, layout);
+    root.replaceChildren(...[breadcrumb, hero, pluginAlert, layout].filter(Boolean));
   }
 
   function renderVersionSidebarList(pluginId, versions, selected) {
     if (!versions.length) {
-      return el("div", { class: "plugin-id", text: "暂无版本" });
+      return el("div", { class: "plugin-id", text: t("common.noVersions") });
     }
     return el(
       "div",
@@ -1033,20 +1999,22 @@
         const active = selected && selected.version === v.version;
         let statusBadge;
         if (verLevelRevoked) {
-          statusBadge = el("span", { class: "badge badge-danger", text: "已撤销" });
+          statusBadge = el("span", { class: "badge badge-danger", text: t("detail.revokedBadge") });
         } else if (anyRevoked) {
-          statusBadge = el("span", { class: "badge badge-warn", text: "含撤销制品" });
+          statusBadge = el("span", { class: "badge badge-warn", text: t("detail.revokedArtifactBadge") });
         } else {
           statusBadge = el("span", {
             class: v.prerelease ? "badge badge-purple" : "badge badge-success",
-            text: v.prerelease ? "测试版" : "正式版",
+            text: v.prerelease ? t("detail.prereleaseBadge") : t("detail.stableBadge"),
           });
         }
+        const publishedSuffix = v.published_at ? ` · ${formatTime(v.published_at)}` : "";
         return el(
           "a",
           {
             class: `version-item ${active ? "active" : ""}`.trim(),
             href: `#/plugin/${encodeURIComponent(pluginId)}/${encodeURIComponent(v.version)}`,
+            "aria-current": active ? "page" : null,
           },
           [
             el("div", { class: "version-item-top" }, [
@@ -1055,7 +2023,12 @@
             ]),
             el("span", {
               class: "plugin-id",
-              text: `${v.mode} · ${v.artifacts.length} 个附件${v.published_at ? ` · ${formatTime(v.published_at)}` : ""}`,
+              text: tCount(
+                "detail.versionSidebarSummaryOne",
+                "detail.versionSidebarSummaryOther",
+                v.artifacts.length,
+                { mode: v.mode, publishedSuffix }
+              ),
             }),
           ]
         );
@@ -1073,46 +2046,46 @@
     const actionsUrl = ver.actions_run_url || (verification && verification.release && verification.release.actions_run_url) || "";
 
     const badges = [
-      el("h2", { class: "section-title", style: "margin:0;", text: `版本 ${ver.version}` }),
+      el("h2", { class: "section-title section-title--flush", text: t("detail.versionHeading", { version: ver.version }) }),
       el("span", {
         class: ver.prerelease ? "badge badge-purple" : "badge badge-success",
-        text: ver.prerelease ? "测试版（需显式选版安装）" : "正式版",
+        text: ver.prerelease ? t("detail.prereleaseNotice") : t("detail.stableBadge"),
       }),
-      el("span", { class: "badge badge-neutral", text: MODE_LABELS[ver.mode] || ver.mode }),
+      el("span", { class: "badge badge-neutral", text: modeLabel(ver.mode) }),
     ];
     if (verLevelRevs.length) {
-      badges.push(el("span", { class: "badge badge-danger", text: "当前版本已撤销" }));
+      badges.push(el("span", { class: "badge badge-danger", text: t("detail.versionRevoked") }));
     } else if (allVerRevs.length) {
-      badges.push(el("span", { class: "badge badge-warn", text: "含已撤销制品" }));
+      badges.push(el("span", { class: "badge badge-warn", text: t("detail.versionHasRevokedArtifacts") }));
     }
 
     const metaNodes = [
-      el("dt", { text: "运行模式" }),
-      el("dd", { text: MODE_LABELS[ver.mode] || ver.mode }),
-      el("dt", { text: "Git Tag" }),
+      el("dt", { text: t("detail.mode") }),
+      el("dd", { text: modeLabel(ver.mode) }),
+      el("dt", { text: t("detail.gitTag") }),
       el("dd", { class: "mono", text: `v${ver.version}` }),
-      el("dt", { text: "批准 / 发布时间" }),
+      el("dt", { text: t("detail.publishedAt") }),
       el("dd", { text: formatTime(ver.published_at) }),
-      el("dt", { text: "Commit SHA" }),
+      el("dt", { text: t("detail.commitSha") }),
       el("dd", { class: "mono", text: ver.commit_sha || "-" }),
-      el("dt", { text: "GitHub Release ID" }),
+      el("dt", { text: t("detail.releaseId") }),
       el("dd", { class: "mono", text: ver.release_id !== undefined && ver.release_id !== "" ? String(ver.release_id) : "-" }),
     ];
     if (ver.protocol_version) {
-      metaNodes.push(el("dt", { text: "协议版本" }), el("dd", { text: ver.protocol_version }));
+      metaNodes.push(el("dt", { text: t("detail.protocolVersion") }), el("dd", { text: ver.protocol_version }));
     }
 
     const sections = [
       el("div", { class: "badge-row" }, badges),
-      el("dl", { class: "meta-list", style: "margin-top:12px;" }, metaNodes),
+      el("dl", { class: "meta-list meta-list--spaced" }, metaNodes),
       el("div", { class: "action-links" }, [
-        renderExternalButton("查看 GitHub Release", releaseUrl, "btn-primary"),
-        renderExternalButton("查看审批 PR", prUrl),
-        renderExternalButton("查看 Actions 校验日志", actionsUrl),
+        renderExternalButton(t("detail.viewRelease"), releaseUrl, "btn-primary"),
+        renderExternalButton(t("detail.viewPr"), prUrl),
+        renderExternalButton(t("detail.viewActions"), actionsUrl),
       ]),
-      el("h3", { class: "section-title", text: "平台附件与宿主兼容范围" }),
+      el("h3", { class: "section-title", text: t("detail.artifactsHeading") }),
       renderArtifactsTable(plugin.plugin_id, ver),
-      el("h3", { class: "section-title", style: "margin-top:20px;", text: "公开校验结果" }),
+      el("h3", { class: "section-title section-title--separated", text: t("detail.verificationHeading") }),
       renderPublicVerificationBox(verification, actionsUrl),
     ];
 
@@ -1121,173 +2094,164 @@
 
   function renderArtifactsTable(pluginId, ver) {
     if (!ver.artifacts.length) {
-      return el("div", { class: "empty-box", text: "该版本没有平台附件。" });
+      return el("div", { class: "empty-box", text: t("common.noArtifacts") });
     }
     const rows = ver.artifacts.map((art) => {
       const revs = matchArtifactRevocations(pluginId, ver.version, art.sha256);
       const dlUrl = safeExternalUrl(art.download_url);
+      let resetTimer = null;
       const copyBtn = art.sha256
         ? el("button", {
             type: "button",
             class: "btn btn-xs",
-            text: "复制",
-            onClick: (e) => {
-              if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(art.sha256).then(() => {
-                  e.target.textContent = "已复制";
-                  setTimeout(() => {
-                    e.target.textContent = "复制";
-                  }, 1200);
-                });
-              }
+            text: t("artifactsTable.copy"),
+            onClick: async (e) => {
+              const btn = e.currentTarget;
+              const ok = await copyTextToClipboard(art.sha256);
+              if (resetTimer) clearTimeout(resetTimer);
+              btn.textContent = ok ? t("artifactsTable.copied") : t("artifactsTable.copyFailed");
+              resetTimer = setTimeout(() => {
+                if (btn.isConnected) {
+                  btn.textContent = t("artifactsTable.copy");
+                }
+              }, 1200);
             },
           })
         : null;
 
-      return el("tr", {}, [
-        el("td", {}, [
+      return [
+        [
           el("div", { class: "mono", text: art.file }),
           art.asset_id !== undefined && art.asset_id !== ""
-            ? el("div", { class: "plugin-id", text: `Asset #${art.asset_id}` })
+            ? el("div", { class: "plugin-id", text: t("artifactsTable.assetId", { assetId: art.asset_id }) })
             : null,
-        ]),
-        el("td", {}, [el("span", { class: "badge badge-neutral", text: `${art.os}/${art.arch}` })]),
-        el("td", { text: formatRange(art.min_service_version, art.max_service_version) }),
-        el("td", {}, [
+        ],
+        el("span", { class: "badge badge-neutral", text: `${art.os}/${art.arch}` }),
+        formatRange(art.min_service_version, art.max_service_version),
+        [
           el("div", { text: formatBytes(art.size) }),
           el("div", { class: "plugin-id", text: `${art.size} B` }),
+        ],
+        el("div", { class: "sha-cell" }, [
+          el("span", { class: "mono", text: art.sha256 ? `${art.sha256.slice(0, 16)}…` : "-", title: art.sha256 }),
+          copyBtn,
         ]),
-        el("td", {}, [
-          el("div", { class: "sha-cell" }, [
-            el("span", { class: "mono", text: art.sha256 ? `${art.sha256.slice(0, 16)}…` : "-", title: art.sha256 }),
-            copyBtn,
-          ]),
-        ]),
-        el("td", {}, [
-          revs.length
-            ? el("span", {
-                class: "badge badge-danger",
-                text: `已撤销 (${revs.map((r) => r.id).join(", ")})`,
-              })
-            : el("span", { class: "badge badge-success", text: "可用" }),
-        ]),
-        el("td", {}, [
-          dlUrl
-            ? el("a", {
-                class: "btn btn-xs",
-                href: dlUrl,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                text: "Release 下载",
-              })
-            : el("span", { class: "plugin-id", text: "-" }),
-        ]),
-      ]);
+        revs.length
+          ? el("span", {
+              class: "badge badge-danger",
+              text: t("artifactsTable.revokedWithIds", { ids: revs.map((r) => r.id).join(", ") }),
+            })
+          : el("span", { class: "badge badge-success", text: t("artifactsTable.available") }),
+        dlUrl
+          ? el("a", {
+              class: "btn btn-xs",
+              href: dlUrl,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              text: t("artifactsTable.download"),
+            })
+          : el("span", { class: "plugin-id", text: "-" }),
+      ];
     });
 
-    return el("div", { class: "table-wrap" }, [
-      el("table", {}, [
-        el("thead", {}, [
-          el("tr", {}, [
-            el("th", { text: "附件文件名" }),
-            el("th", { text: "平台" }),
-            el("th", { text: "宿主兼容范围" }),
-            el("th", { text: "体积" }),
-            el("th", { text: "SHA-256" }),
-            el("th", { text: "状态" }),
-            el("th", { text: "下载" }),
-          ]),
-        ]),
-        el("tbody", {}, rows),
-      ]),
-    ]);
+    return renderResponsiveTable({
+      idPrefix: "artifacts",
+      ariaLabel: t("artifactsTable.ariaLabel"),
+      columns: [
+        t("artifactsTable.colFile"),
+        t("artifactsTable.colPlatform"),
+        t("artifactsTable.colHostRange"),
+        t("artifactsTable.colSize"),
+        t("artifactsTable.colSha256"),
+        t("artifactsTable.colStatus"),
+        t("artifactsTable.colDownload"),
+      ],
+      rows,
+    });
   }
 
   function renderPublicVerificationBox(v, actionsUrl) {
     if (!v) {
       return el("div", { class: "empty-box" }, [
-        el("p", { text: "当前目录快照未附带与该版本签名制品匹配的公开校验摘要。" }),
-        renderExternalButton("前往 GitHub Actions 查看完整日志", actionsUrl),
+        el("p", { text: t("verification.missing") }),
+        renderExternalButton(t("verification.viewFullActions"), actionsUrl),
       ]);
     }
     const icon = v.icon || {};
     const iconDesc = icon.eligible
-      ? `合规 PNG (${icon.width}×${icon.height}, ${formatBytes(icon.size_bytes)})`
-      : "未提供合规 PNG，已自动回退占位图";
+      ? t("verification.iconEligible", {
+          width: icon.width,
+          height: icon.height,
+          size: formatBytes(icon.size_bytes),
+        })
+      : t("verification.iconFallback");
+
+    const errCount = v.error_count ?? 0;
+    const warnCount = v.warning_count ?? 0;
 
     const items = [
-      el("div", { class: "badge-row", style: "margin-bottom:10px;" }, [
+      el("div", { class: "badge-row badge-row--spaced-bottom" }, [
         el("span", {
           class: v.ok ? "badge badge-success" : "badge badge-danger",
-          text: v.ok ? "静态验包通过" : `静态验包未通过 (${v.error_count ?? 0} 项错误)`,
+          text: v.ok
+            ? t("verification.staticPassed")
+            : tCount("verification.staticFailedOne", "verification.staticFailedOther", errCount),
         }),
-        el("span", { class: "badge badge-neutral", text: `规则版本 ${v.rule_version || "v2"}` }),
-        el("span", { class: "badge badge-neutral", text: `校验时间 ${formatTime(v.checked_at)}` }),
+        el("span", { class: "badge badge-neutral", text: t("verification.ruleVersion", { version: v.rule_version || "v2" }) }),
+        el("span", { class: "badge badge-neutral", text: t("verification.checkedAt", { time: formatTime(v.checked_at) }) }),
       ]),
       el("dl", { class: "meta-list" }, [
-        el("dt", { text: "静态图标检查" }),
+        el("dt", { text: t("verification.iconCheck") }),
         el("dd", { text: iconDesc }),
-        el("dt", { text: "公开告警数" }),
-        el("dd", { text: `${v.warning_count} 条` }),
+        el("dt", { text: t("verification.warningCountLabel") }),
+        el("dd", {
+          text: tCount("verification.warningCountValueOne", "verification.warningCountValueOther", warnCount),
+        }),
       ]),
     ];
 
     if (Array.isArray(v.artifacts) && v.artifacts.length) {
-      items.push(
-        el("div", { class: "table-wrap", style: "margin-top:12px;" }, [
-          el("table", {}, [
-            el("thead", {}, [
-              el("tr", {}, [
-                el("th", { text: "附件" }),
-                el("th", { text: "包根" }),
-                el("th", { text: "条目数" }),
-                el("th", { text: "解压体积" }),
-                el("th", { text: "Unix 执行位" }),
-                el("th", { text: "错误 / 告警" }),
-                el("th", { text: "结果" }),
-              ]),
-            ]),
-            el(
-              "tbody",
-              {},
-              v.artifacts.map((a) =>
-                el("tr", {}, [
-                  el("td", { class: "mono", text: a.file }),
-                  el("td", { class: "mono", text: a.package_root || "(根平铺)" }),
-                  el("td", { text: String(a.entry_count ?? "-") }),
-                  el("td", { text: formatBytes(a.uncompressed_bytes) }),
-                  el("td", {
-                    text:
-                      a.command_has_unix_exec_bit === null || a.command_has_unix_exec_bit === undefined
-                        ? "不适用"
-                        : a.command_has_unix_exec_bit
-                          ? "已设置 (0o111)"
-                          : "未设置",
-                  }),
-                  el("td", { text: `${a.error_count ?? 0} / ${a.warning_count ?? 0}` }),
-                  el("td", {}, [
-                    el("span", {
-                      class: a.ok ? "badge badge-success" : "badge badge-danger",
-                      text: a.ok ? "通过" : "失败",
-                    }),
-                  ]),
-                ])
-              )
-            ),
-          ]),
-        ])
-      );
+      const tableNode = renderResponsiveTable({
+        idPrefix: "verif",
+        ariaLabel: t("verification.tableAriaLabel"),
+        columns: [
+          t("verification.colFile"),
+          t("verification.colPackageRoot"),
+          t("verification.colEntryCount"),
+          t("verification.colUncompressed"),
+          t("verification.colUnixExecBit"),
+          t("verification.colErrorsWarnings"),
+          t("verification.colResult"),
+        ],
+        rows: v.artifacts.map((a) => [
+          el("span", { class: "mono", text: a.file }),
+          el("span", { class: "mono", text: a.package_root || t("verification.packageRootFlat") }),
+          String(a.entry_count ?? "-"),
+          formatBytes(a.uncompressed_bytes),
+          a.command_has_unix_exec_bit === null || a.command_has_unix_exec_bit === undefined
+            ? t("verification.notApplicable")
+            : a.command_has_unix_exec_bit
+              ? t("verification.execBitSet")
+              : t("verification.execBitUnset"),
+          `${a.error_count ?? 0} / ${a.warning_count ?? 0}`,
+          el("span", {
+            class: a.ok ? "badge badge-success" : "badge badge-danger",
+            text: a.ok ? t("verification.pass") : t("verification.fail"),
+          }),
+        ]),
+      });
+      tableNode.style.marginTop = "12px";
+      items.push(tableNode);
     }
 
     items.push(
       el("p", {
-        class: "plugin-id",
-        style: "margin-top:10px;margin-bottom:0;",
-        text: "说明：公开页面仅展示经签名制品身份核对的公开静态校验摘要，安装包内 check_args 预检由 Lumichera 服务端在安装阶段执行，受限审核日志请在 GitHub Actions 查看。",
+        class: "plugin-id verification-note",
+        text: t("verification.disclaimer"),
       })
     );
 
-    return el("div", { class: "card", style: "background:var(--surface-subtle);box-shadow:none;" }, items);
+    return el("div", { class: "card verification-card" }, items);
   }
 
   function renderRevocationsView(root) {
@@ -1295,69 +2259,63 @@
     const releases = getReleasedRevocationIds();
     const revUpdated = (state.panelMeta && state.panelMeta.revocations_updated_at) || "";
 
-    const header = el("div", { class: "card", style: "margin-bottom:16px;" }, [
-      el("h1", { class: "section-title", text: "官方撤销清单" }),
+    const header = el("div", { class: "card revocation-header-card" }, [
+      el("h1", { class: "section-title", text: t("revocations.title") }),
       el("p", {
-        class: "plugin-id",
-        style: "margin:0;",
-        text: `撤销清单修订 #${state.revocations.revision} · 更新时间 ${formatTime(revUpdated)} · 生效规则 ${rules.length} 条 · 显式解除 ${releases.length} 条。规则解除仅来自签名目标 releases 中的显式 ID，历史撤销持久化由 Lumichera 服务端负责。`,
+        class: "plugin-id revocation-summary",
+        text: t("revocations.summary", {
+          revision: state.revocations.revision,
+          updated: formatTime(revUpdated),
+          activeCount: rules.length,
+          releasedCount: releases.length,
+        }),
       }),
     ]);
 
     const activeSection = rules.length
-      ? el("div", { class: "card table-wrap", style: "margin-bottom:16px;" }, [
-          el("h2", { class: "section-title", text: `生效中的撤销规则 (${rules.length})` }),
-          el("table", {}, [
-            el("thead", {}, [
-              el("tr", {}, [
-                el("th", { text: "规则 ID" }),
-                el("th", { text: "插件 ID" }),
-                el("th", { text: "层级" }),
-                el("th", { text: "作用范围 / 目标摘要" }),
-                el("th", { text: "状态" }),
-                el("th", { text: "公开原因" }),
-              ]),
+      ? el("div", { class: "card revocation-section-card" }, [
+          el("h2", { class: "section-title", text: t("revocations.activeHeading", { count: rules.length }) }),
+          renderResponsiveTable({
+            idPrefix: "revocations",
+            ariaLabel: t("revocations.tableAriaLabel"),
+            columns: [
+              t("revocations.colRuleId"),
+              t("revocations.colPluginId"),
+              t("revocations.colScope"),
+              t("revocations.colTarget"),
+              t("revocations.colStatus"),
+              t("revocations.colReason"),
+            ],
+            rows: rules.map((r) => [
+              el("span", { class: "mono", text: r.id }),
+              el("a", {
+                class: "mono",
+                href: `#/plugin/${encodeURIComponent(r.plugin_id)}`,
+                text: r.plugin_id,
+              }),
+              el("span", {
+                class: r.scope === "plugin" ? "badge badge-danger" : "badge badge-warn",
+                text: scopeLabel(r.scope),
+              }),
+              el("span", { class: "mono", text: formatRuleTarget(r), title: r.sha256 || r.version_range || "" }),
+              el("span", { class: "badge badge-danger", text: t("revocations.activeBadge") }),
+              r.reason || "-",
             ]),
-            el(
-              "tbody",
-              {},
-              rules.map((r) =>
-                el("tr", {}, [
-                  el("td", { class: "mono", text: r.id }),
-                  el("td", {}, [
-                    el("a", {
-                      class: "mono",
-                      href: `#/plugin/${encodeURIComponent(r.plugin_id)}`,
-                      text: r.plugin_id,
-                    }),
-                  ]),
-                  el("td", {}, [
-                    el("span", {
-                      class: r.scope === "plugin" ? "badge badge-danger" : "badge badge-warn",
-                      text: SCOPE_LABELS[r.scope] || r.scope,
-                    }),
-                  ]),
-                  el("td", { class: "mono", text: formatRuleTarget(r), title: r.sha256 || r.version_range || "" }),
-                  el("td", {}, [el("span", { class: "badge badge-danger", text: "生效中" })]),
-                  el("td", { text: r.reason || "-" }),
-                ])
-              )
-            ),
-          ]),
+          }),
         ])
-      : el("div", { class: "empty-box", style: "margin-bottom:16px;", text: "当前无生效中的撤销规则。" });
+      : el("div", { class: "empty-box revocation-section-card", text: t("revocations.emptyActive") });
 
     const releasesSection = el("div", { class: "card" }, [
-      el("h2", { class: "section-title", text: `已显式解除的规则 ID (${releases.length})` }),
+      el("h2", { class: "section-title", text: t("revocations.liftedHeading", { count: releases.length }) }),
       releases.length
         ? el(
             "div",
             { class: "badge-row" },
             releases.map((relId) =>
-              el("span", { class: "badge badge-neutral mono", text: `已解除 · ${relId}` })
+              el("span", { class: "badge badge-neutral mono", text: t("revocations.liftedTag", { id: relId }) })
             )
           )
-        : el("p", { class: "plugin-id", style: "margin:0;", text: "当前签名撤销目标中无显式解除的规则 ID。" }),
+        : el("p", { class: "plugin-id stack-tight", text: t("revocations.emptyLifted") }),
     ]);
 
     root.replaceChildren(header, activeSection, releasesSection);
@@ -1370,22 +2328,30 @@
     });
   }
 
-  function renderSnapshotError(root, reason) {
+  function renderSnapshotError(root, errInfo) {
     root.replaceChildren(
       el("div", { class: "alert alert-danger", role: "alert" }, [
-        el("strong", { text: "快照无法确认：" }),
-        el("span", { text: reason }),
+        el("strong", { text: t("error.heading") }),
+        el("span", { text: formatSnapshotError(errInfo) }),
         el("p", {
-          class: "plugin-id",
-          style: "margin:8px 0 0 0;",
-          text: "为避免在部署切换或撤销清单损坏时展示误导性的安全状态，面板已停止渲染目录内容。请刷新页面或检查同批次静态产物完整性。",
+          class: "plugin-id alert-fineprint",
+          text: t("error.stopHint"),
         }),
       ])
     );
   }
 
+  function safeDecodeSegment(seg) {
+    try {
+      return decodeURIComponent(seg);
+    } catch (_) {
+      return seg;
+    }
+  }
+
   function renderRoute() {
     const root = document.getElementById("app-root");
+    if (!root) return;
     if (state.snapshotError) {
       renderSnapshotError(root, state.snapshotError);
       return;
@@ -1393,7 +2359,7 @@
     if (!state.catalog || !state.revocations) return;
     const rawHash = window.location.hash || "#/";
     const path = rawHash.replace(/^#\/?/, "");
-    const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
+    const parts = path.split("/").filter(Boolean).map(safeDecodeSegment);
 
     if (parts[0] === "revocations") {
       updateNavHighlight("revocations");
@@ -1411,59 +2377,66 @@
 
   async function fetchVerifiedJson(url, label, expectedIntegrity) {
     if (!url) {
-      throw new Error(`缺少 ${label} 的下载地址配置`);
+      throw new LocalizedError("FETCH_MISSING_URL", { label });
     }
     if (!expectedIntegrity || typeof expectedIntegrity.sha256 !== "string" || !SHA256_LOWER_RE.test(expectedIntegrity.sha256) ||
         !Number.isSafeInteger(expectedIntegrity.size) || expectedIntegrity.size < 0) {
-      throw new Error(`panel-config.json 缺少 ${label} 的同批次 SHA-256 摘要或字节长度`);
+      throw new LocalizedError("FETCH_MISSING_INTEGRITY", { label });
     }
     let resp;
     try {
       resp = await fetch(url, { cache: "no-store" });
     } catch (err) {
-      throw new Error(`无法抓取 ${label}: ${err && err.message ? err.message : String(err)}`);
+      throw new LocalizedError("FETCH_NETWORK_ERROR", {
+        label,
+        detail: err && err.message ? err.message : String(err),
+      });
     }
     if (!resp.ok) {
-      throw new Error(`无法加载 ${label} (HTTP ${resp.status})`);
+      throw new LocalizedError("FETCH_HTTP_ERROR", { label, status: resp.status });
     }
     const buf = await resp.arrayBuffer();
     if (buf.byteLength !== expectedIntegrity.size) {
-      throw new Error(
-        `${label} 字节长度与同批次清单不符（实际 ${buf.byteLength} != 预期 ${expectedIntegrity.size}），可能跨越了不同部署批次`
-      );
+      throw new LocalizedError("FETCH_SIZE_MISMATCH", {
+        label,
+        actual: buf.byteLength,
+        expected: expectedIntegrity.size,
+      });
     }
     const actualSha256 = await computeSha256Hex(buf);
     if (actualSha256 !== expectedIntegrity.sha256) {
-      throw new Error(
-        `${label} 摘要校验失败（可能跨越了不同部署批次或文件已损坏）`
-      );
+      throw new LocalizedError("FETCH_SHA256_MISMATCH", { label });
     }
     const text = new TextDecoder("utf-8").decode(buf).replace(/^\uFEFF/, "");
     try {
       return JSON.parse(text);
     } catch (err) {
-      throw new Error(`解析 ${label} JSON 失败: ${err && err.message ? err.message : String(err)}`);
+      throw new LocalizedError("FETCH_JSON_PARSE_ERROR", {
+        label,
+        detail: err && err.message ? err.message : String(err),
+      });
     }
   }
 
   async function bootstrap() {
+    bindLanguageSwitch();
+    bindThemeToggle();
+    bindScrollElevation();
+    applyStaticLocale();
+    renderStatusStrip();
+
     const root = document.getElementById("app-root");
     try {
       const cfgResp = await fetch("./panel-config.json", { cache: "no-store" });
       if (!cfgResp.ok) {
-        throw new Error(`无法加载 panel-config.json (HTTP ${cfgResp.status})`);
+        throw new LocalizedError("CONFIG_HTTP_ERROR", { status: cfgResp.status });
       }
       const cfg = await cfgResp.json();
       if (!cfg || typeof cfg !== "object" || !cfg.integrity || typeof cfg.integrity !== "object") {
-        throw new Error("panel-config.json 缺少同批次完整性摘要 (integrity)");
+        throw new LocalizedError("CONFIG_MISSING_INTEGRITY");
       }
       Object.assign(state.config, cfg);
-
-      if (state.config.site_title) {
-        document.title = `${state.config.site_title} · 静态只读面板`;
-        const brand = document.getElementById("brand-title");
-        if (brand) brand.textContent = state.config.site_title;
-      }
+      applyStaticLocale();
 
       const [rawCatalog, rawRevocations, verificationsData, panelMetaData] = await Promise.all([
         fetchVerifiedJson(state.config.catalog_url, "catalog.json", state.config.integrity.catalog),
@@ -1475,11 +2448,11 @@
       validateCatalogDocument(rawCatalog);
       validateRevocationsDocument(rawRevocations);
       if (panelMetaData?.schema_version !== 1) {
-        throw new Error("panel-meta.json 格式无效");
+        throw new LocalizedError("PANEL_META_INVALID");
       }
       if (verificationsData?.schema_version !== 1 || verificationsData.catalog_revision !== rawCatalog.revision ||
           !Array.isArray(verificationsData.items)) {
-        throw new Error("verifications.json 格式或目录修订无效");
+        throw new LocalizedError("VERIFICATIONS_INVALID");
       }
       const verifications = new Map();
       for (const item of verificationsData.items) {
@@ -1490,11 +2463,11 @@
             !Number.isSafeInteger(item.error_count) || item.error_count < 0 ||
             !Number.isSafeInteger(item.warning_count) || item.warning_count < 0 ||
             !isValidPluginId(item.plugin_id) || !parseReleaseSemVer(item.version)) {
-          throw new Error("verifications.json 含无效的公开验包摘要");
+          throw new LocalizedError("VERIFICATION_ITEM_INVALID");
         }
         const verKey = `${item.plugin_id}@${item.version}`;
         if (verifications.has(verKey)) {
-          throw new Error(`verifications.json 包含重复的公开验包摘要: ${verKey}`);
+          throw new LocalizedError("VERIFICATION_DUPLICATE", { verKey });
         }
         verifications.set(verKey, item);
       }
@@ -1504,7 +2477,7 @@
       const plugins = rawCatalog.plugins.map((rawPlugin) => {
         const normalized = normalizePlugin(rawPlugin);
         if (seenPluginIds.has(normalized.plugin_id)) {
-          throw new Error(`catalog.json 包含重复的 plugin_id: ${normalized.plugin_id}`);
+          throw new LocalizedError("CATALOG_DUPLICATE_PLUGIN_ID", { pluginId: normalized.plugin_id });
         }
         seenPluginIds.add(normalized.plugin_id);
         return normalized;
@@ -1513,16 +2486,28 @@
       state.catalog = { ...rawCatalog, plugins };
       state.verifications = verifications;
 
-      state.snapshotError = "";
+      state.snapshotError = null;
       buildGitHubHeaderLinks();
+      applyStaticLocale();
       renderStatusStrip();
       renderRoute();
       window.addEventListener("hashchange", renderRoute);
     } catch (err) {
-      state.snapshotError = err && err.message ? err.message : String(err);
+      if (err instanceof LocalizedError) {
+        state.snapshotError = { code: err.code, params: err.params, rawMessage: err.message };
+      } else {
+        state.snapshotError = {
+          code: "fallbackRaw",
+          params: { detail: err && err.message ? err.message : String(err) },
+          rawMessage: err && err.message ? err.message : String(err),
+        };
+      }
       buildGitHubHeaderLinks();
+      applyStaticLocale();
       renderStatusStrip();
-      renderSnapshotError(root, state.snapshotError);
+      if (root) {
+        renderSnapshotError(root, state.snapshotError);
+      }
     }
   }
 

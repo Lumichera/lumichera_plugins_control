@@ -1,22 +1,55 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" id="theme-color-meta" content="#fafafa">
   <title>Lumichera 插件目录 · 静态只读面板</title>
+  <script>
+    (function () {
+      var resolved = "light";
+      try {
+        var saved = window.localStorage.getItem("lumichera_panel_theme");
+        if (saved === "light" || saved === "dark") {
+          resolved = saved;
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          resolved = "dark";
+        }
+      } catch (_) {}
+      document.documentElement.setAttribute("data-theme", resolved);
+    })();
+  </script>
   <link rel="stylesheet" href="./assets/panel.css">
 </head>
 <body>
-  <header class="site-header">
+  <a class="skip-link" href="#app-root">跳到主要内容</a>
+  <header class="site-header" id="site-header">
     <div class="container header-inner">
-      <div class="brand-block">
-        <a href="#/" class="brand-link" id="brand-title">Lumichera 插件目录</a>
-        <span class="badge badge-neutral">静态只读面板</span>
+      <div class="header-top">
+        <div class="brand-block">
+          <a href="#/" class="brand-link" id="brand-title">Lumichera 插件目录</a>
+          <span class="badge badge-neutral" id="brand-badge">静态只读面板</span>
+        </div>
+        <div class="header-actions">
+          <div class="lang-switch" id="lang-switch" role="group" aria-label="界面语言">
+            <button type="button" class="lang-btn active" data-lang="zh-CN" aria-pressed="true">中文</button>
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">English</button>
+          </div>
+          <button type="button" class="icon-btn" id="theme-toggle" aria-pressed="false" aria-label="切换深色模式">
+            <svg class="theme-icon theme-icon--sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zm0-5 2 2h-4l2-2zm0 20-2-2h4l-2 2zM2 11h2v2H2v-2zm18 0h2v2h-2v-2zM4.93 4.93l1.41 1.41-1.41 1.41-1.41-1.41 1.41-1.41zm12.73 12.73 1.41 1.41-1.41 1.41-1.41-1.41 1.41-1.41zM19.07 4.93l1.41 1.41-1.41 1.41-1.41-1.41 1.41-1.41zM6.34 17.66l1.41 1.41-1.41 1.41-1.41-1.41 1.41-1.41z"/>
+            </svg>
+            <svg class="theme-icon theme-icon--moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8A9.1 9.1 0 0 0 12 3z"/>
+            </svg>
+          </button>
+        </div>
       </div>
       <nav class="header-nav" id="header-nav" aria-label="主导航">
         <a href="#/" class="nav-link" data-nav="catalog">插件列表</a>
         <a href="#/revocations" class="nav-link" data-nav="revocations">撤销清单</a>
-        <span class="nav-divider" aria-hidden="true"></span>
+        <span class="nav-divider" id="nav-divider" aria-hidden="true"></span>
         <a id="gh-repo-link" class="nav-link external-link hidden" target="_blank" rel="noopener noreferrer">Registry 仓库</a>
         <a id="gh-pulls-link" class="nav-link external-link hidden" target="_blank" rel="noopener noreferrer">审批 PR</a>
         <a id="gh-actions-link" class="nav-link external-link hidden" target="_blank" rel="noopener noreferrer">Actions 验包</a>
@@ -27,21 +60,21 @@
   <section class="status-strip">
     <div class="container status-inner">
       <div class="status-metrics" id="status-metrics">
-        <span>正在核对同批次公开目录快照…</span>
+        <span id="status-loading-text">正在核对同批次公开目录快照…</span>
       </div>
-      <div class="status-hint">
+      <div class="status-hint" id="status-hint">
         日常登记、审批与撤销均在 GitHub 完成；受限审核日志请通过 GitHub 仓库权限查看。
       </div>
     </div>
   </section>
 
   <main class="container main-content" id="app-root">
-    <div class="loading-box">正在加载并核对同批次目录、撤销清单与公开校验结果…</div>
+    <div class="loading-box" id="initial-loading-box">正在加载并核对同批次目录、撤销清单与公开校验结果…</div>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>由官方 Registry 发布流程生成的静态只读产物，Lumichera 服务端直接验证签名目录并从 GitHub Release 下载安装包。</span>
+      <span id="footer-desc">由官方 Registry 发布流程生成的静态只读产物，Lumichera 服务端直接验证签名目录并从 GitHub Release 下载安装包。</span>
       <span id="footer-snapshot-meta"></span>
     </div>
   </footer>

@@ -6,7 +6,7 @@
 
 用这个仓库可以在本机或 GitHub Actions 中检查插件安装包，也可以用官方插件目录和撤销清单生成网页。生成的网页可在本机预览，也可发布到 GitHub Pages。手头没有目录文件时，可以用 `sync-preview` 下载并验证官方文件，然后在本机查看。
 
-目录网页支持按关键词、插件功能、运行方式、正式版或预发布版、撤销状态查找插件。详情页列出各版本的下载地址、用于核对文件的 SHA-256 值，以及适用的 Lumichera 服务版本。生成网页时如果提供了与该版本相符的公开检查结果，详情页也会显示它。网页仅供查看。登记插件、审批发布和撤销仍在官方目录的 GitHub 仓库中办理。
+目录网页支持按关键词、插件功能、运行方式、正式版或预发布版、撤销状态查找插件，并已适配手机竖屏与桌面布局。界面按 MUI（Material Design）规范实现：色板、阴影、圆角、间距与字号均来自统一的 `--mui-*` 设计令牌，组件对齐 Card、Chip、Button、Table、Alert、TextField、Tabs 的几何与状态层规范，并随系统 `prefers-color-scheme` 自动切换浅色/深色主题。页头提供「中文 / English」语言切换与主题切换按钮，默认使用简体中文并通过浏览器本地存储记住手动选择（插件名称、作者、描述、公开撤销原因与自定义站点标题保留官方原文）。详情页列出各版本的下载地址、用于核对文件的 SHA-256 值，以及适用的 Lumichera 服务版本。生成网页时如果提供了与该版本相符的公开检查结果，详情页也会显示它。网页仅供查看。登记插件、审批发布和撤销仍在官方目录的 GitHub 仓库中办理。
 
 ## 快速开始
 
@@ -154,7 +154,7 @@ python -m app preview-panel --dir .\dist --port 8080
 
 `verify-panel --dir` 可以单独检查生成目录。传入 `--catalog` 和 `--revocations` 时，还会逐字节比对原始目录和撤销清单。通过检查后，把整个 `dist/` 目录一次发布到 GitHub Pages，保留文件的相对位置和 `.nojekyll`。
 
-浏览器下载数据后，会先核对文件大小和 SHA-256，再读取 JSON 并显示网页。计算时优先使用浏览器自带的加密功能（Web Crypto），不可用时改用网页脚本内置的算法。文件缺失、JSON 格式有误或校验值不符时，网页会提示“快照无法确认”。
+浏览器下载数据后，会先核对文件大小和 SHA-256，再读取 JSON 并显示网页。计算时优先使用浏览器自带的加密功能（Web Crypto），不可用时改用网页脚本内置的算法。文件缺失、JSON 格式有误或校验值不符时，网页会提示“快照无法确认”（英文界面为 `"Snapshot Unverified"`）并停止渲染目录，且在错误状态下仍可即时切换中英文提示。
 
 ## 下载官方目录并在本机预览
 
@@ -278,7 +278,7 @@ python -m unittest discover -s tests -p test_panel_builder_and_contract.py -v
 
 This repository lets you inspect plugin packages locally or in GitHub Actions, and generate a static web panel from the official plugin catalog and revocation list. The generated site can be previewed locally or published to GitHub Pages. If you do not have the catalog files on hand, you can use `sync-preview` to download and verify the official files, then view them locally.
 
-The catalog web panel supports searching plugins by keyword, plugin capability, execution mode, stable or prerelease channel, and revocation status. Each detail page lists version download URLs, SHA-256 digests for file verification, and compatible Lumichera service versions. If public verification results matching that version were provided when building the panel, the detail page displays them as well. The panel is read-only. Registering plugins, approving releases, and issuing revocations are still handled in the official registry's GitHub repository.
+The catalog web panel supports searching plugins by keyword, plugin capability, execution mode, stable or prerelease channel, and revocation status, and adapts responsively to both mobile portrait and desktop viewports. The UI follows the MUI (Material Design) specification: palette, elevation, shape, spacing, and type scale all come from shared `--mui-*` design tokens, and every component matches the geometry and state-layer behavior of Card, Chip, Button, Table, Alert, TextField, and Tabs. The theme follows the system `prefers-color-scheme` setting and can be overridden manually. A `中文 / English` switcher and a theme toggle in the header default to Simplified Chinese and remember manual selections in browser local storage (while plugin names, authors, descriptions, public revocation reasons, and custom site titles remain verbatim). Each detail page lists version download URLs, SHA-256 digests for file verification, and compatible Lumichera service versions. If public verification results matching that version were provided when building the panel, the detail page displays them as well. The panel is read-only. Registering plugins, approving releases, and issuing revocations are still handled in the official registry's GitHub repository.
 
 ## Quick Start
 
@@ -426,7 +426,7 @@ After starting the preview server, open the URL printed in the terminal in your 
 
 `verify-panel --dir` can check an output directory on its own; passing `--catalog` and `--revocations` additionally performs a byte-for-byte comparison against the original files. Once verified, deploy the entire `dist/` directory to GitHub Pages together, preserving relative paths and `.nojekyll`.
 
-After fetching the data files, the browser verifies each file's size and SHA-256 before parsing the JSON and rendering the page. It prefers the browser's built-in Web Crypto API and falls back to a bundled script implementation if Web Crypto is unavailable. If any file is missing, contains invalid JSON, or fails checksum verification, the page displays an unverified-snapshot warning (`"快照无法确认"`).
+After fetching the data files, the browser verifies each file's size and SHA-256 before parsing the JSON and rendering the page. It prefers the browser's built-in Web Crypto API and falls back to a bundled script implementation if Web Crypto is unavailable. If any file is missing, contains invalid JSON, or fails checksum verification, the page displays an unverified-snapshot warning (`"快照无法确认"` / `"Snapshot Unverified"`) and stops rendering the catalog, while still supporting instant language switching on the error notice.
 
 ## Download and Preview the Official Catalog Locally
 
