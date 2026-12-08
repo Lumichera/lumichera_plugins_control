@@ -464,7 +464,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 2. inspect
     p_inspect = sub.add_parser("inspect", help="对单个 Lumichera 扩展 ZIP 包执行本地静态检查")
     p_inspect.add_argument("file", help="待检查的 ZIP 文件路径")
-    p_inspect.add_argument("--os", default="", help="目标操作系统（如 windows / linux），用于权限位与后缀校验")
+    p_inspect.add_argument(
+        "--os",
+        default="",
+        help="目标操作系统（如 windows / linux），影响 Unix 可执行权限位检查与 Windows 后缀补全",
+    )
     p_inspect.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_inspect.set_defaults(func=_cmd_inspect)
 
