@@ -41,12 +41,12 @@ python -m app verify-release --plugin-id example-plugin --release-assets .\relea
 
 `inspect --os` 用来指定安装包面向的操作系统。省略时，工具读取插件说明文件 `manifest.json` 中的 `compatibility.os`。省略 `--json` 时，命令会输出便于直接阅读的文字。
 
-对于由 Lumichera 服务管理的插件（`mode` 为 `managed`），如果运行环境（`runtime.env_type`）是 `binary` 或 `venv`，工具会按 `runtime.command` 在包内查找启动文件。
+对于由 Lumichera 服务管理的插件（`mode` 为 `managed`，当前仅限 `Storage`），如果运行环境（`runtime.env_type`）是 `binary` 或 `venv`，工具会按 `runtime.command` 在包内查找启动文件。
 
 - 如果目标都是 Linux、macOS（`darwin`）、FreeBSD、OpenBSD 或 NetBSD，启动文件必须有 Unix 可执行权限（报错中写作 `0o111`）。
 - 如果目标包含 `windows` 或 `any`，或者说明文件和命令都未指定系统，工具可以补全 Windows 文件后缀。只有在按原名找不到文件且命令没有后缀时，才会尝试 `.com`、`.exe`、`.bat` 和 `.cmd`。
 
-`manifest.json` 必须使用 UTF-8 编码。可以把它放在 ZIP 根目录。如果所有文件都放在同一个顶层文件夹里，也可以把它放在这个文件夹下。`schema_version` 填数字 `1`，`kind` 填字符串 `"expand"`，`protocol_version` 填字符串 `"1"`。可发布的插件类型为 `FaceDetect`、`ImageTextToVector` 和 `GeoDetect`。`Backup` 已停止接受新发布。插件名称 `name` 用 UTF-8 编码后至多 32 字节。
+`manifest.json` 必须使用 UTF-8 编码。可以把它放在 ZIP 根目录。如果所有文件都放在同一个顶层文件夹里，也可以把它放在这个文件夹下；但官方 Registry 自动发现要求 `manifest.json` 位于 ZIP 根目录，`verify-release` 遇到单层包装目录时会给出告警。`schema_version` 填数字 `1`，`kind` 填字符串 `"expand"`，`protocol_version` 填字符串 `"1"`。可发布的插件类型为 `FaceDetect`、`ImageTextToVector`、`GeoDetect` 和 `Storage`。`Backup` 已停止接受新发布。新包必须满足类型与运行模式配对：`Storage` 只能使用 `managed`，其余公开类型只能使用 `external`。`Storage` 包还须声明 `storage_type`、`storage_protocol_version: "1"`、`grpc/1/mtls` 的 `transport`、`compatibility.min_service_version >= 1.5.0`（制品附件也须填写相等的最低版本），按需提供经严格校验的 `config_schema`；`runtime.args` 必须包含 `--bootstrap-stdin` 与 `${PORT}`，`auto_start` 不得为 `false`，`health.path` 必须省略或为空。非 `Storage` 包不得声明 Storage 字段，`external` 包不得声明 `config_schema`，旧字段 `storage_drivers` 不再接受。插件名称 `name` 用 UTF-8 编码后至多 32 字节。
 
 压缩包大小和解压后的总大小各不得超过 512 MiB。ZIP 最多可含 10,000 个文件或目录条目，`manifest.json` 至多 256 KiB。工具会检查包内路径是否合法、是否含符号链接、整理路径写法后是否有重名文件或文件与目录同名，还会检查实际解压大小、用于检测损坏的 CRC 校验值、启动所需文件和图标。
 
@@ -95,7 +95,7 @@ python -m app verify-release \
   --tag v1.0.0 \
   --expected-version 1.0.0 \
   --expected-type FaceDetect \
-  --expected-mode managed \
+  --expected-mode external \
   --no-prerelease \
   --repo Lumichera/example-plugin \
   --commit-sha 0123456789012345678901234567890123456789 \
@@ -313,12 +313,12 @@ python -m app verify-release --plugin-id example-plugin --release-assets .\relea
 
 `inspect --os` specifies the target operating system for the package. When omitted, the tool reads `compatibility.os` from `manifest.json`. When `--json` is omitted, the command prints human-readable text.
 
-For plugins managed by the Lumichera service (`mode` is `managed`), if the runtime environment (`runtime.env_type`) is `binary` or `venv`, the tool looks up the entrypoint inside the package using `runtime.command`:
+For plugins managed by the Lumichera service (`mode` is `managed`, currently `Storage` only), if the runtime environment (`runtime.env_type`) is `binary` or `venv`, the tool looks up the entrypoint inside the package using `runtime.command`:
 
 - If all targets are Linux, macOS (`darwin`), FreeBSD, OpenBSD, or NetBSD, the entrypoint file must have Unix execute permissions (reported as `0o111` in errors).
 - If targets include `windows` or `any`, or neither the manifest nor the command specifies an OS, the tool can resolve Windows file extensions. Only when the exact name is not found and the command has no suffix will it try `.com`, `.exe`, `.bat`, and `.cmd`.
 
-`manifest.json` must be UTF-8 encoded. You may place it at the ZIP root, or inside a single top-level directory if all files in the archive live under that directory. Set `schema_version` to the integer `1`, `kind` to the string `"expand"`, and `protocol_version` to the string `"1"`. Accepted plugin types for new releases are `FaceDetect`, `ImageTextToVector`, and `GeoDetect`. `Backup` no longer accepts new releases. The plugin `name` must be at most 32 bytes when UTF-8 encoded.
+`manifest.json` must be UTF-8 encoded. You may place it at the ZIP root, or inside a single top-level directory if all files in the archive live under that directory; however, official Registry auto-discovery requires `manifest.json` at the ZIP root, and `verify-release` emits a warning for single-directory wrappers. Set `schema_version` to the integer `1`, `kind` to the string `"expand"`, and `protocol_version` to the string `"1"`. Accepted plugin types for new releases are `FaceDetect`, `ImageTextToVector`, `GeoDetect`, and `Storage`. `Backup` no longer accepts new releases. New packages must pair type with mode: `Storage` must use `managed`, while all other public types must use `external`. `Storage` packages must also declare `storage_type`, `storage_protocol_version: "1"`, a `grpc/1/mtls` `transport`, and `compatibility.min_service_version >= 1.5.0` (artifact bounds must declare the same minimum), with a strictly validated `config_schema` when provided; `runtime.args` must include `--bootstrap-stdin` and `${PORT}`, `auto_start` must not be `false`, and `health.path` must be omitted or empty. Non-`Storage` packages must not declare Storage fields, `external` packages must not declare `config_schema`, and the legacy `storage_drivers` field is rejected. The plugin `name` must be at most 32 bytes when UTF-8 encoded.
 
 Both the compressed archive size and the total uncompressed size must not exceed 512 MiB. A ZIP archive may contain at most 10,000 file or directory entries, and `manifest.json` must be at most 256 KiB. The tool validates path safety inside the archive, rejects symlinks, checks for duplicate files or file/directory collisions after path normalization, and verifies uncompressed sizes, CRC checksums for corruption detection, required startup files, and icons.
 
@@ -367,7 +367,7 @@ python -m app verify-release \
   --tag v1.0.0 \
   --expected-version 1.0.0 \
   --expected-type FaceDetect \
-  --expected-mode managed \
+  --expected-mode external \
   --no-prerelease \
   --repo Lumichera/example-plugin \
   --commit-sha 0123456789012345678901234567890123456789 \

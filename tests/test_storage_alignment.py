@@ -1,0 +1,999 @@
+import copy
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from app.artifacts import ArtifactValidationError, validate_artifact_consistency
+from app.cli import main
+from app.config import INSPECTION_RULE_VERSION
+from app.manifest import (
+    ManifestValidationError,
+    default_manifest,
+    inspect_expand_zip,
+    validate_config_schema_bytes,
+    validate_manifest,
+)
+from app.panel_builder import PanelBuildError, build_panel, verify_panel_output
+from app.verifier import validate_public_verification_summary
+
+
+def _valid_schema() -> dict:
+    return {
+        "schema_version": 1,
+        "driver_type": "acme",
+        "auth_mode": "static",
+        "root": {"supported": True, "required": False, "label": "Root"},
+        "groups": [{"id": "connection", "label": "Connection", "order": 10}],
+        "fields": [
+            {
+                "key": "endpoint",
+                "aliases": ["url"],
+                "type": "string",
+                "required": True,
+                "location_role": "endpoint",
+                "validation": {"format": "url", "max_length": 512},
+                "ui": {"group": "connection", "order": 10, "widget": "text", "label": "Endpoint"},
+            },
+            {
+                "key": "bucket",
+                "type": "string",
+                "required": True,
+                "location_role": "container",
+                "ui": {"group": "connection", "order": 20, "widget": "text", "label": "Bucket"},
+            },
+            {
+                "key": "api_secret",
+                "type": "string",
+                "secret": True,
+                "ui": {"group": "connection", "order": 30, "widget": "password", "label": "Secret"},
+            },
+            {
+                "key": "mode_choice",
+                "type": "enum",
+                "default": "fast",
+                "validation": {"enum_options": [{"value": "fast", "label": "Fast"}, {"value": "safe"}]},
+                "ui": {"group": "connection", "order": 40, "widget": "select", "label": "Mode"},
+            },
+        ],
+    }
+
+
+def _valid_storage_manifest() -> dict:
+    return {
+        "schema_version": 1,
+        "id": "acme_storage",
+        "kind": "expand",
+        "type": "Storage",
+        "name": "Acme Storage Driver",
+        "version": "1.0.0",
+        "author": "Lumichera",
+        "homepage": "",
+        "description": "Managed Acme storage driver plugin",
+        "protocol_version": "1",
+        "storage_protocol_version": "1",
+        "storage_type": "acme",
+        "config_schema": "config.schema.json",
+        "mode": "managed",
+        "compatibility": {
+            "os": ["windows"],
+            "arch": ["amd64"],
+            "min_service_version": "1.5.0",
+        },
+        "health": {"interval_sec": 15, "timeout_sec": 5, "ready_timeout_sec": 30},
+        "runtime": {
+            "env_type": "binary",
+            "command": "storage-plugin-acme.exe",
+            "args": ["--port", "${PORT}", "--bootstrap-stdin"],
+            "check_args": ["--check"],
+            "required_files": ["storage-plugin-acme.exe", "config.schema.json"],
+            "auto_start": True,
+        },
+        "transport": {"protocol": "grpc", "version": "1", "security": "mtls"},
+    }
+
+
+def _schema_bytes(doc: dict, *, indent: int = 2) -> bytes:
+    return json.dumps(doc, ensure_ascii=False, indent=indent).replace("\r\n", "\n").encode("utf-8")
+
+
+def _write_zip(
+    path: Path,
+    manifest: dict,
+    *,
+    schema_bytes: bytes | None = None,
+    include_binary: bool = True,
+    wrapper: str = "",
+) -> None:
+    prefix = f"{wrapper}/" if wrapper else ""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(prefix + "manifest.json", json.dumps(manifest, ensure_ascii=False))
+        if include_binary:
+            info = zipfile.ZipInfo(prefix + manifest["runtime"]["command"])
+            info.external_attr = 0o100755 << 16
+            archive.writestr(info, b"MZ" + b"\x00" * 32)
+        if schema_bytes is not None:
+            archive.writestr(prefix + "config.schema.json", schema_bytes)
+
+
+def _storage_public_verification(
+    *,
+    plugin_id: str = "acme_storage",
+    repo: str = "Lumichera/acme-storage",
+    version: str = "1.0.0",
+    sha256: str = "a" * 64,
+    file_name: str = "acme_storage-1.0.0-windows-amd64.zip",
+    storage_type: str = "acme",
+    commit_sha: str = "b" * 40,
+    release_id: int = 123456,
+) -> dict:
+    return {
+        "format": "lumichera-verification-public/1",
+        "schema_version": 1,
+        "rule_version": INSPECTION_RULE_VERSION,
+        "ok": True,
+        "checked_at": "2026-12-22T00:00:00Z",
+        "plugin_id": plugin_id,
+        "version": version,
+        "tag": f"v{version}",
+        "channel": "stable",
+        "prerelease": False,
+        "type": "Storage",
+        "mode": "managed",
+        "name": "Acme Storage Driver",
+        "protocol_version": "1",
+        "storage_type": storage_type,
+        "storage_protocol_version": "1",
+        "transport": {"protocol": "grpc", "version": "1", "security": "mtls"},
+        "release": {
+            "repo": repo,
+            "commit_sha": commit_sha,
+            "release_id": release_id,
+            "release_url": f"https://github.com/{repo}/releases/tag/v{version}",
+            "approval_pr_url": "",
+            "actions_run_url": "",
+            "tag": f"v{version}",
+        },
+        "icon": {
+            "present": False,
+            "eligible": False,
+            "ext": "",
+            "sha256": "",
+            "size_bytes": 0,
+            "width": 0,
+            "height": 0,
+            "target_path": "",
+        },
+        "artifacts": [
+            {
+                "file": file_name,
+                "os": "windows",
+                "arch": "amd64",
+                "min_service_version": "1.5.0",
+                "max_service_version": "",
+                "file_size": 4321,
+                "sha256": sha256,
+                "asset_id": 987654,
+                "download_url": f"https://github.com/{repo}/releases/download/v{version}/{file_name}",
+                "package_root": "",
+                "entry_count": 3,
+                "uncompressed_bytes": 5000,
+                "command_exact_match": True,
+                "command_has_unix_exec_bit": True,
+                "ok": True,
+                "warning_count": 0,
+                "error_count": 0,
+            }
+        ],
+        "error_count": 0,
+        "warning_count": 0,
+    }
+
+
+def _storage_catalog(verification: dict | None = None) -> dict:
+    base = _storage_public_verification()
+    art = base["artifacts"][0]
+    version_doc = {
+        "version": "1.0.0",
+        "channel": "stable",
+        "mode": "managed",
+        "commit_sha": "b" * 40,
+        "release_id": 123456,
+        "storage_type": "acme",
+        "storage_protocol_version": "1",
+        "transport": {"protocol": "grpc", "version": "1", "security": "mtls"},
+        "artifacts": [
+            {
+                "file": art["file"],
+                "asset_id": art["asset_id"],
+                "download_url": art["download_url"],
+                "os": "windows",
+                "arch": "amd64",
+                "min_service_version": "1.5.0",
+                "max_service_version": None,
+                "size": art["file_size"],
+                "sha256": art["sha256"],
+            }
+        ],
+    }
+    if verification is not None:
+        version_doc["published_at"] = "2026-12-22T00:00:00Z"
+    return {
+        "format": "lumichera-registry-catalog/1",
+        "schema_version": 1,
+        "revision": 1,
+        "plugins": [
+            {
+                "plugin_id": "acme_storage",
+                "repo": "Lumichera/acme-storage",
+                "schema_version": 1,
+                "type": "Storage",
+                "name": "Acme Storage Driver",
+                "versions": [version_doc],
+            }
+        ],
+    }
+
+
+def _revocations() -> dict:
+    return {
+        "format": "lumichera-registry-revocations/1",
+        "schema_version": 1,
+        "revision": 1,
+        "rules": [],
+        "releases": [],
+    }
+
+
+class StorageManifestTest(unittest.TestCase):
+    def test_default_manifest_templates_are_type_aware(self):
+        storage_doc = default_manifest(
+            expand_id="acme_storage",
+            expand_type="Storage",
+            name="Acme Storage",
+            storage_type="acme",
+            config_schema="config.schema.json",
+        )
+        storage = validate_manifest(storage_doc)
+        self.assertEqual(storage["mode"], "managed")
+        self.assertEqual(storage["compatibility"]["min_service_version"], "1.5.0")
+        self.assertNotIn("path", storage["health"])
+        self.assertEqual(storage["transport"], {"protocol": "grpc", "version": "1", "security": "mtls"})
+        self.assertIn("--bootstrap-stdin", storage["runtime"]["args"])
+        self.assertIn("${PORT}", storage["runtime"]["args"])
+        self.assertIn("config.schema.json", storage["runtime"]["required_files"])
+
+        external_doc = default_manifest(
+            expand_id="face_external",
+            expand_type="FaceDetect",
+            name="Face External",
+        )
+        external = validate_manifest(external_doc)
+        self.assertEqual(external["mode"], "external")
+        self.assertEqual(external["health"]["path"], "/model/status")
+        self.assertNotIn("runtime", external)
+        self.assertNotIn("compatibility", external)
+
+    def test_valid_storage_manifest_and_host_extended_schema(self):
+        manifest = validate_manifest(_valid_storage_manifest())
+        self.assertEqual(manifest["storage_type"], "acme")
+        self.assertEqual(manifest["storage_protocol_version"], "1")
+        self.assertEqual(manifest["transport"], {"protocol": "grpc", "version": "1", "security": "mtls"})
+        self.assertEqual(manifest["config_schema"], "config.schema.json")
+        self.assertNotIn("path", manifest["health"])
+
+        schema = _valid_schema()
+        schema["location_contract_version"] = 1
+        schema["location_guards"] = [{"id": "legacy_bucket", "key": "legacy_bucket", "type": "string"}]
+        schema["fields"][1]["location_group"] = "buckets"
+        schema["fields"][1]["location_priority"] = 1
+        schema["fields"].append(
+            {
+                "key": "fallback_bucket",
+                "type": "string",
+                "location_role": "container",
+                "location_group": "buckets",
+                "location_priority": 2,
+            }
+        )
+        _dt = validate_config_schema_bytes(
+            _schema_bytes(schema), "config.schema.json", storage_type="acme", require_driver_type=True
+        )
+        self.assertEqual(_dt["driver_type"], "acme")
+
+    def test_storage_type_and_mode_matrix(self):
+        valid = _valid_storage_manifest()
+        cases = []
+        for key, value in (
+            ("mode", "external"),
+            ("storage_protocol_version", "2"),
+            ("storage_protocol_version", 1),
+            ("storage_type", "local"),
+            ("storage_type", "bad type"),
+            ("storage_type", ""),
+            ("transport", {"protocol": "grpc", "version": "1"}),
+            ("transport", {"protocol": "http", "version": "1", "security": "mtls"}),
+            ("transport", {"protocol": "grpc", "version": "1", "security": "mtls", "extra": "x"}),
+            ("storage_drivers", ["acme"]),
+            ("compatibility", {"os": ["windows"], "arch": ["amd64"]}),
+            ("compatibility", {"min_service_version": "1.4.9"}),
+            ("health", {"path": "/model/status"}),
+            ("config_schema", "../config.schema.json"),
+        ):
+            doc = copy.deepcopy(valid)
+            doc[key] = value
+            cases.append((f"{key}={value!r}", doc, False))
+        doc = copy.deepcopy(valid)
+        doc["health"] = {"path": ""}
+        cases.append(("empty health.path", doc, True))
+        doc = copy.deepcopy(valid)
+        doc["health"] = {"path": "   "}
+        cases.append(("whitespace-only health.path", doc, True))
+        doc = copy.deepcopy(valid)
+        doc["health"] = {}
+        cases.append(("omitted health.path", doc, True))
+        doc = copy.deepcopy(valid)
+        doc["compatibility"]["min_service_version"] = "v1.5.0+build.1"
+        cases.append(("manifest v/build min", doc, True))
+        doc = copy.deepcopy(valid)
+        del doc["runtime"]["auto_start"]
+        cases.append(("omitted auto_start", doc, True))
+
+        for label, doc, accepted in cases:
+            with self.subTest(label=label):
+                if accepted:
+                    validate_manifest(doc)
+                else:
+                    with self.assertRaises(ManifestValidationError):
+                        validate_manifest(doc)
+
+    def test_runtime_args_and_auto_start_rules(self):
+        valid = _valid_storage_manifest()
+        bad_args = [
+            ["--port", "${PORT}"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--token", "x"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "-token=x"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--token=x"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--token=${TOKEN}"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--service-url", "http://x"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--service-url=http://x"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "${SERVICE_URL}"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--register"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "--register=x"],
+            ["--port", "${PORT}", "--bootstrap-stdin", "-token"],
+        ]
+        for args in bad_args:
+            doc = copy.deepcopy(valid)
+            doc["runtime"]["args"] = args
+            with self.subTest(args=args):
+                with self.assertRaises(ManifestValidationError):
+                    validate_manifest(doc)
+        for check_args in (["--check", "${PORT}"], ["--check", "${TOKEN}"], ["--register"], ["--service-url=x"]):
+            doc = copy.deepcopy(valid)
+            doc["runtime"]["check_args"] = check_args
+            with self.subTest(check_args=check_args):
+                with self.assertRaises(ManifestValidationError):
+                    validate_manifest(doc)
+        doc = copy.deepcopy(valid)
+        doc["runtime"]["auto_start"] = False
+        with self.assertRaises(ManifestValidationError):
+            validate_manifest(doc)
+
+    def test_cross_type_field_exclusivity(self):
+        base = {
+            "schema_version": 1,
+            "id": "face-external",
+            "kind": "expand",
+            "type": "FaceDetect",
+            "name": "Face External",
+            "version": "1.0.0",
+            "protocol_version": "1",
+            "mode": "external",
+        }
+        validate_manifest(base)
+        for key, value in (
+            ("mode", "managed"),
+            ("storage_type", "acme"),
+            ("storage_protocol_version", "1"),
+            ("transport", {"protocol": "grpc", "version": "1", "security": "mtls"}),
+            ("config_schema", "config.schema.json"),
+            ("storage_drivers", ["acme"]),
+        ):
+            doc = dict(base)
+            doc[key] = value
+            with self.subTest(key=key):
+                with self.assertRaises(ManifestValidationError):
+                    validate_manifest(doc)
+
+    def test_config_schema_strict_rules(self):
+        valid_doc = _valid_schema()
+        cases: list[tuple[str, bytes, bool]] = []
+
+        good = _schema_bytes(valid_doc)
+        cases.append(("valid", good, True))
+        cases.append(("bom", b"\xef\xbb\xbf" + good, False))
+        cases.append(("crlf", good.replace(b"\n", b"\r\n"), False))
+        cases.append(
+            (
+                "duplicate key",
+                b'{"schema_version":1,"schema_version":1,"fields":[]}',
+                False,
+            )
+        )
+        cases.append(("NaN", b'{"schema_version":1,"fields":[],"x":NaN}', False))
+        cases.append(("trailing", good + b" {}", False))
+        cases.append(("oversized", b'{"schema_version":1,"fields":[]}' + b" " * 32768, False))
+        unknown = copy.deepcopy(valid_doc)
+        unknown["unknown_top"] = 1
+        cases.append(("unknown top key", _schema_bytes(unknown), False))
+        wrong_version = copy.deepcopy(valid_doc)
+        wrong_version["schema_version"] = 2
+        cases.append(("schema_version", _schema_bytes(wrong_version), False))
+        wrong_driver = copy.deepcopy(valid_doc)
+        wrong_driver["driver_type"] = "other"
+        cases.append(("driver_type mismatch", _schema_bytes(wrong_driver), False))
+        bad_auth = copy.deepcopy(valid_doc)
+        bad_auth["auth_mode"] = "magic"
+        cases.append(("auth_mode", _schema_bytes(bad_auth), False))
+        too_many_groups = copy.deepcopy(valid_doc)
+        too_many_groups["groups"] = [{"id": f"g{i}"} for i in range(17)]
+        cases.append(("groups limit", _schema_bytes(too_many_groups), False))
+        too_many_fields = copy.deepcopy(valid_doc)
+        too_many_fields["fields"] = [{"key": f"f{i}", "type": "string"} for i in range(65)]
+        cases.append(("fields limit", _schema_bytes(too_many_fields), False))
+
+        def field_case(label: str, mutator, accepted: bool = False):
+            doc = copy.deepcopy(valid_doc)
+            mutator(doc)
+            cases.append((label, _schema_bytes(doc), accepted))
+
+        field_case("bad key", lambda d: d["fields"][0].__setitem__("key", "Bad-Key"))
+        field_case("reserved key", lambda d: d["fields"][0].__setitem__("key", "statebackup_enabled"))
+        field_case("alias conflict", lambda d: d["fields"][1].__setitem__("aliases", ["endpoint"]))
+        field_case("too many aliases", lambda d: d["fields"][0].__setitem__("aliases", [f"a{i}" for i in range(9)]))
+        field_case("bad type", lambda d: d["fields"][0].__setitem__("type", "object"))
+        field_case("secret+managed", lambda d: d["fields"][2].update({"secret": True, "managed": "oauth"}))
+        field_case(
+            "endpoint non-string",
+            lambda d: d["fields"][1].update({"location_role": "endpoint", "type": "integer"}),
+        )
+        field_case("container number", lambda d: d["fields"][3].__setitem__("location_role", "container") or d["fields"][3].__setitem__("type", "number") or d["fields"][3].__setitem__("validation", {}))
+        field_case("duplicate endpoint", lambda d: d["fields"].append({"key": "endpoint2", "type": "string", "location_role": "endpoint"}))
+        field_case(
+            "visible self",
+            lambda d: d["fields"][0]["ui"].__setitem__("visible_when", {"field": "endpoint", "eq": True}),
+        )
+        field_case(
+            "visible unknown",
+            lambda d: d["fields"][0]["ui"].__setitem__("visible_when", {"field": "nope", "eq": True}),
+        )
+        field_case(
+            "visible managed",
+            lambda d: d["fields"][2].update({"managed": "oauth", "secret": False})
+            or d["fields"][0]["ui"].__setitem__("visible_when", {"field": "api_secret", "eq": True}),
+        )
+        field_case(
+            "visible empty condition",
+            lambda d: d["fields"][0]["ui"].__setitem__("visible_when", {"field": "bucket"}),
+        )
+        field_case(
+            "visible eq object",
+            lambda d: d["fields"][0]["ui"].__setitem__("visible_when", {"field": "bucket", "eq": {"a": 1}}),
+        )
+        field_case("enum missing options", lambda d: d["fields"][3].pop("validation"))
+        field_case("pattern too long", lambda d: d["fields"][0]["validation"].__setitem__("pattern", "a" * 257))
+        field_case("bad default", lambda d: d["fields"][3].__setitem__("default", "unknown"))
+        field_case("min>max", lambda d: d["fields"][0]["validation"].update({"min": 5, "max": 1}))
+
+        for label, raw, accepted in cases:
+            with self.subTest(label=label):
+                if accepted:
+                    validate_config_schema_bytes(
+                        raw, "config.schema.json", storage_type="acme", require_driver_type=True
+                    )
+                else:
+                    with self.assertRaises(ManifestValidationError):
+                        validate_config_schema_bytes(
+                            raw, "config.schema.json", storage_type="acme", require_driver_type=True
+                        )
+
+    def test_inspect_zip_validates_schema_required_files_and_cli_output(self):
+        valid_manifest = _valid_storage_manifest()
+        schema_bytes = _schema_bytes(_valid_schema())
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            good = base / "acme_storage-1.0.0-windows-amd64.zip"
+            _write_zip(good, valid_manifest, schema_bytes=schema_bytes)
+            with good.open("rb") as fp:
+                result = inspect_expand_zip(fp, target_os="windows")
+            self.assertEqual(result.manifest["config_schema"], "config.schema.json")
+            self.assertEqual(result.config_schema_sha256, hashlib.sha256(schema_bytes).hexdigest())
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["inspect", str(good), "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["storage_type"], "acme")
+            self.assertEqual(payload["storage_protocol_version"], "1")
+            self.assertEqual(payload["transport"]["security"], "mtls")
+            self.assertEqual(payload["config_schema"], "config.schema.json")
+
+            text_out = io.StringIO()
+            with redirect_stdout(text_out):
+                code = main(["inspect", str(good)])
+            self.assertEqual(code, 0)
+            self.assertIn("storage_type : acme", text_out.getvalue())
+            self.assertIn("transport    : grpc/1/mtls", text_out.getvalue())
+
+            missing_schema = base / "missing-schema.zip"
+            _write_zip(missing_schema, valid_manifest, schema_bytes=None)
+            with missing_schema.open("rb") as fp:
+                with self.assertRaises(ManifestValidationError):
+                    inspect_expand_zip(fp, target_os="windows")
+
+            manifest_not_required = copy.deepcopy(valid_manifest)
+            manifest_not_required["runtime"]["required_files"] = ["storage-plugin-acme.exe"]
+            not_required = base / "not-required.zip"
+            _write_zip(not_required, manifest_not_required, schema_bytes=schema_bytes)
+            with not_required.open("rb") as fp:
+                with self.assertRaises(ManifestValidationError):
+                    inspect_expand_zip(fp, target_os="windows")
+
+
+class StorageReleaseTest(unittest.TestCase):
+    def test_artifact_consistency_storage_min_version_cases(self):
+        manifest = validate_manifest(_valid_storage_manifest())
+        common = dict(
+            expand_id="acme_storage",
+            expand_type="Storage",
+            version="1.0.0",
+            mode="managed",
+            art_os="windows",
+            art_arch="amd64",
+            download_url="https://github.com/Lumichera/acme-storage/releases/download/v1.0.0/acme_storage-1.0.0-windows-amd64.zip",
+            sha256="a" * 64,
+            file_size=100,
+            manifest=manifest,
+        )
+        validate_artifact_consistency(**common, art_min_service="1.5.0", art_max_service="")
+        for bad_min in ("", "1.4.9", "1.5.1"):
+            with self.subTest(min=bad_min):
+                with self.assertRaises(ArtifactValidationError):
+                    validate_artifact_consistency(**common, art_min_service=bad_min, art_max_service="")
+
+        v_min = copy.deepcopy(manifest)
+        v_min["compatibility"]["min_service_version"] = "v1.5.0+build.7"
+        validate_artifact_consistency(**{**common, "manifest": v_min}, art_min_service="1.5.0", art_max_service="")
+        with self.assertRaises(ArtifactValidationError):
+            validate_artifact_consistency(
+                **common,
+                art_min_service="1.5.0+meta",
+                art_max_service="",
+            )
+
+    def _write_release(self, base: Path, *, wrapper: str = "", manifest: dict | None = None, file_name: str = "acme_storage-1.0.0-windows-amd64.zip") -> tuple[Path, Path]:
+        manifest = manifest or _valid_storage_manifest()
+        schema_bytes = _schema_bytes(_valid_schema())
+        (base / file_name).unlink(missing_ok=True)
+        _write_zip(base / file_name, manifest, schema_bytes=schema_bytes, wrapper=wrapper)
+        assets = {
+            "schema_version": 1,
+            "artifacts": [
+                {
+                    "file": file_name,
+                    "os": "windows",
+                    "arch": "amd64",
+                    "min_service_version": "1.5.0",
+                    "max_service_version": "",
+                }
+            ],
+        }
+        assets_path = base / "release-assets.json"
+        assets_path.write_text(json.dumps(assets), encoding="utf-8")
+        return assets_path, base / file_name
+
+    def test_verify_release_storage_report_public_summary_and_rule_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            assets_path, _ = self._write_release(base)
+            full_path = base / "full.json"
+            public_path = base / "public.json"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(
+                    [
+                        "verify-release",
+                        "--plugin-id",
+                        "acme_storage",
+                        "--release-assets",
+                        str(assets_path),
+                        "--tag",
+                        "v1.0.0",
+                        "--expected-version",
+                        "1.0.0",
+                        "--expected-type",
+                        "Storage",
+                        "--expected-mode",
+                        "managed",
+                        "--no-prerelease",
+                        "--repo",
+                        "Lumichera/acme-storage",
+                        "--output",
+                        str(full_path),
+                        "--public-output",
+                        str(public_path),
+                        "--quiet",
+                    ]
+                )
+            self.assertEqual(code, 0, full_path.read_text(encoding="utf-8"))
+            report = json.loads(full_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["rule_version"], INSPECTION_RULE_VERSION)
+            self.assertEqual(report["storage_type"], "acme")
+            self.assertEqual(report["storage_protocol_version"], "1")
+            self.assertEqual(report["transport"], {"protocol": "grpc", "version": "1", "security": "mtls"})
+            public = json.loads(public_path.read_text(encoding="utf-8"))
+            self.assertEqual(public["storage_type"], "acme")
+            self.assertEqual(public["storage_protocol_version"], "1")
+            self.assertEqual(public["transport"]["protocol"], "grpc")
+            self.assertEqual(public["rule_version"], "v3")
+
+            # Public summary round-tripping keeps the Storage fields.
+            sanitized = validate_public_verification_summary(public)
+            self.assertEqual(sanitized["transport"], public["transport"])
+
+    def test_verify_release_rejects_wrong_expected_pairing_and_warns_wrapper(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            assets_path, _ = self._write_release(base)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(
+                    [
+                        "verify-release",
+                        "--plugin-id",
+                        "acme_storage",
+                        "--release-assets",
+                        str(assets_path),
+                        "--tag",
+                        "v1.0.0",
+                        "--expected-type",
+                        "Storage",
+                        "--expected-mode",
+                        "external",
+                        "--no-prerelease",
+                    ]
+                )
+            self.assertEqual(code, 1)
+            report = json.loads(out.getvalue())
+            self.assertTrue(any(e["code"] == "EXPECTED_TYPE_MODE_MISMATCH" for e in report["errors"]))
+
+            wrapped_dir = base / "wrapped"
+            wrapped_dir.mkdir()
+            assets_path, _ = self._write_release(wrapped_dir, wrapper="acme_storage")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(
+                    [
+                        "verify-release",
+                        "--plugin-id",
+                        "acme_storage",
+                        "--release-assets",
+                        str(assets_path),
+                        "--tag",
+                        "v1.0.0",
+                        "--no-prerelease",
+                        "--expected-type",
+                        "Storage",
+                        "--expected-mode",
+                        "managed",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["artifacts"][0]["package_root"], "acme_storage")
+            self.assertTrue(
+                any("单层顶层目录" in warning for warning in report["artifacts"][0]["warnings"])
+            )
+
+    def test_cross_platform_storage_metadata_mismatch(self):
+        mutations = {
+            "storage_type": lambda m: m.__setitem__("storage_type", "other"),
+            "storage_protocol_version": lambda m: m.__setitem__("storage_protocol_version", "2"),
+            "transport": lambda m: m["transport"].__setitem__("security", "tls"),
+        }
+        for field_name, mutate in mutations.items():
+            with self.subTest(field=field_name):
+                with tempfile.TemporaryDirectory() as root:
+                    base = Path(root)
+                    manifest = _valid_storage_manifest()
+                    schema_bytes = _schema_bytes(_valid_schema())
+                    file1 = "acme_storage-1.0.0-windows-amd64.zip"
+                    file2 = "acme_storage-1.0.0-windows-arm64.zip"
+                    _write_zip(base / file1, manifest, schema_bytes=schema_bytes)
+                    manifest2 = copy.deepcopy(manifest)
+                    mutate(manifest2)
+                    schema2 = _valid_schema()
+                    if field_name == "storage_type":
+                        schema2["driver_type"] = "other"
+                    _write_zip(base / file2, manifest2, schema_bytes=_schema_bytes(schema2))
+                    (base / "release-assets.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": 1,
+                                "artifacts": [
+                                    {
+                                        "file": file1,
+                                        "os": "windows",
+                                        "arch": "amd64",
+                                        "min_service_version": "1.5.0",
+                                        "max_service_version": "",
+                                    },
+                                    {
+                                        "file": file2,
+                                        "os": "windows",
+                                        "arch": "arm64",
+                                        "min_service_version": "1.5.0",
+                                        "max_service_version": "",
+                                    },
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = main(
+                            [
+                                "verify-release",
+                                "--plugin-id",
+                                "acme_storage",
+                                "--release-assets",
+                                str(base / "release-assets.json"),
+                                "--tag",
+                                "v1.0.0",
+                                "--no-prerelease",
+                            ]
+                        )
+                    self.assertEqual(code, 1)
+                    report = json.loads(out.getvalue())
+                    self.assertFalse(report["ok"])
+                    if field_name == "storage_type":
+                        self.assertTrue(
+                            any(
+                                e["code"] == "CROSS_ARTIFACT_METADATA_MISMATCH"
+                                for e in report["errors"]
+                            )
+                        )
+
+
+class StoragePanelTest(unittest.TestCase):
+    def test_storage_catalog_builds_and_identity_check_uses_storage_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            catalog = _storage_catalog(verification=_storage_public_verification())
+            (base / "cat.json").write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+            (base / "rev.json").write_text(json.dumps(_revocations(), ensure_ascii=False), encoding="utf-8")
+            (base / "ver.json").write_text(
+                json.dumps(_storage_public_verification(), ensure_ascii=False), encoding="utf-8"
+            )
+            out = base / "dist"
+            summary = build_panel(
+                catalog_path=base / "cat.json",
+                revocations_path=base / "rev.json",
+                output_dir=out,
+                verifications_path=base / "ver.json",
+            )
+            self.assertEqual(summary["verification_count"], 1)
+            self.assertEqual(summary["version_count"], 1)
+            verified = verify_panel_output(out)
+            self.assertEqual(verified["plugin_count"], 1)
+
+            mismatch = _storage_public_verification(storage_type="other")
+            (base / "ver-bad.json").write_text(json.dumps(mismatch, ensure_ascii=False), encoding="utf-8")
+            out_bad = base / "dist_bad"
+            summary_bad = build_panel(
+                catalog_path=base / "cat.json",
+                revocations_path=base / "rev.json",
+                output_dir=out_bad,
+                verifications_path=base / "ver-bad.json",
+            )
+            self.assertEqual(summary_bad["verification_count"], 0)
+            self.assertEqual(summary_bad["unmatched_verification_count"], 1)
+
+    def test_browser_panel_storage_validation_parity(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        panel_path = Path(__file__).resolve().parent.parent / "app" / "panel_assets" / "panel.js"
+        source = panel_path.read_text(encoding="utf-8")
+        marker = 'document.addEventListener("DOMContentLoaded", bootstrap);'
+        self.assertIn(marker, source)
+        storage_plugin = _storage_catalog()["plugins"][0]
+        storage_plugin["versions"][0]["protocol_version"] = "1"
+        legacy_plugin = {
+            "plugin_id": "example-plugin",
+            "repo": "Lumichera/example-plugin",
+            "schema_version": 1,
+            "type": "FaceDetect",
+            "name": "Example Plugin",
+            "versions": [
+                {
+                    "version": "1.0.0",
+                    "channel": "stable",
+                    "mode": "managed",
+                    "commit_sha": "d1492f6a904c73ea43d61b25b9bef8866b3ba053",
+                    "release_id": 464333270,
+                    "artifacts": [
+                        {
+                            "file": "example-plugin-1.0.0-linux-amd64.zip",
+                            "asset_id": 815977922,
+                            "download_url": "https://github.com/Lumichera/example-plugin/releases/download/v1.0.0/example-plugin-1.0.0-linux-amd64.zip",
+                            "os": "linux",
+                            "arch": "amd64",
+                            "min_service_version": None,
+                            "max_service_version": None,
+                            "size": 1762,
+                            "sha256": "24be1e4aedb57ccf490342ff3a7d44fe43cdc74c3207635d2df64ec18e07e653",
+                        }
+                    ],
+                }
+            ],
+        }
+        bad_mode = copy.deepcopy(storage_plugin)
+        bad_mode["versions"][0]["mode"] = "external"
+        bad_bound = copy.deepcopy(storage_plugin)
+        bad_bound["versions"][0]["artifacts"][0]["min_service_version"] = None
+        bad_missing_transport = copy.deepcopy(storage_plugin)
+        bad_missing_transport["versions"][0].pop("transport")
+        payload = json.dumps(
+            {
+                "storage": storage_plugin,
+                "legacy": legacy_plugin,
+                "badMode": bad_mode,
+                "badBound": bad_bound,
+                "badMissingTransport": bad_missing_transport,
+            },
+            ensure_ascii=False,
+        )
+        script = f"""
+const vm = require("vm");
+const fs = require("fs");
+globalThis.document = {{
+  addEventListener() {{}},
+  documentElement: {{ lang: "", getAttribute() {{ return null; }}, setAttribute() {{}} }},
+  body: {{ classList: {{ toggle() {{}} }} }},
+  getElementById() {{ return null; }},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+}};
+globalThis.window = {{
+  localStorage: {{ getItem() {{ return null; }}, setItem() {{}} }},
+  matchMedia() {{ return {{ matches: false }}; }},
+  addEventListener() {{}},
+  requestAnimationFrame() {{}},
+  scrollY: 0,
+  location: {{ hash: "#/" }},
+  crypto: null,
+}};
+const src = fs.readFileSync({json.dumps(str(panel_path))}, "utf8").replace(
+  {json.dumps(marker)},
+  "globalThis.__panelExports = {{ normalizePlugin, validateCatalogDocument, LocalizedError, formatSnapshotError }};"
+);
+vm.runInThisContext(src);
+const api = globalThis.__panelExports;
+const input = JSON.parse(fs.readFileSync(require("path").join(__dirname, "payload.json"), "utf8"));
+function tryNormalize(p) {{
+  try {{ return {{ ok: true, plugin: api.normalizePlugin(p) }}; }}
+  catch (e) {{ return {{ ok: false, code: e && e.code ? e.code : String(e) }}; }}
+}}
+const storage = tryNormalize(input.storage);
+const legacy = tryNormalize(input.legacy);
+const badMode = tryNormalize(input.badMode);
+const badBound = tryNormalize(input.badBound);
+const badMissingTransport = tryNormalize(input.badMissingTransport);
+console.log(JSON.stringify({{
+  storageOk: storage.ok,
+  storageType: storage.ok ? storage.plugin.versions[0].storage_type : null,
+  transport: storage.ok ? storage.plugin.versions[0].transport : null,
+  legacyOk: legacy.ok,
+  badModeCode: badMode.code,
+  badBoundCode: badBound.code,
+  badMissingTransportCode: badMissingTransport.code,
+}}));
+"""
+        with tempfile.TemporaryDirectory() as temp_root:
+            temp_path = Path(temp_root)
+            script_path = temp_path / "panel_check.js"
+            script_path.write_text(script, encoding="utf-8")
+            (temp_path / "payload.json").write_text(payload, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(script_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(result["storageOk"], result)
+        self.assertEqual(result["storageType"], "acme")
+        self.assertEqual(result["transport"]["security"], "mtls")
+        self.assertTrue(result["legacyOk"], result)
+        self.assertEqual(result["badModeCode"], "INVALID_TYPE_MODE_PAIRING")
+        self.assertEqual(result["badBoundCode"], "INVALID_STORAGE_ARTIFACT_BOUND")
+        self.assertEqual(result["badMissingTransportCode"], "INVALID_STORAGE_METADATA")
+
+    def test_catalog_rejects_invalid_storage_and_nonlegacy_managed(self):
+        base_catalog = _storage_catalog()
+        mutations = [
+            ("storage external", lambda c: c["plugins"][0]["versions"][0].__setitem__("mode", "external")),
+            (
+                "missing transport",
+                lambda c: c["plugins"][0]["versions"][0].pop("transport"),
+            ),
+            (
+                "extra transport key",
+                lambda c: c["plugins"][0]["versions"][0]["transport"].__setitem__("extra", "x"),
+            ),
+            (
+                "storage protocol",
+                lambda c: c["plugins"][0]["versions"][0].__setitem__("storage_protocol_version", "2"),
+            ),
+            (
+                "storage type local",
+                lambda c: c["plugins"][0]["versions"][0].__setitem__("storage_type", "local"),
+            ),
+            (
+                "min null",
+                lambda c: c["plugins"][0]["versions"][0]["artifacts"][0].__setitem__("min_service_version", None),
+            ),
+            (
+                "min too low",
+                lambda c: c["plugins"][0]["versions"][0]["artifacts"][0].__setitem__("min_service_version", "1.4.9"),
+            ),
+            (
+                "non storage declares storage field",
+                lambda c: (
+                    c["plugins"][0].__setitem__("type", "FaceDetect"),
+                    c["plugins"][0]["versions"][0].__setitem__("mode", "external"),
+                ),
+            ),
+            (
+                "nonlegacy managed",
+                lambda c: (
+                    c["plugins"][0].__setitem__("type", "FaceDetect"),
+                    c["plugins"][0].__setitem__("plugin_id", "not-legacy"),
+                    c["plugins"][0]["versions"][0].pop("storage_type"),
+                    c["plugins"][0]["versions"][0].pop("storage_protocol_version"),
+                    c["plugins"][0]["versions"][0].pop("transport"),
+                ),
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            rev = base / "rev.json"
+            rev.write_text(json.dumps(_revocations()), encoding="utf-8")
+            for label, mutate in mutations:
+                with self.subTest(label=label):
+                    catalog = copy.deepcopy(base_catalog)
+                    mutate(catalog)
+                    cat = base / "cat.json"
+                    cat.write_text(json.dumps(catalog), encoding="utf-8")
+                    with self.assertRaises(PanelBuildError):
+                        build_panel(
+                            catalog_path=cat,
+                            revocations_path=rev,
+                            output_dir=base / "out",
+                        )
+
+
+if __name__ == "__main__":
+    unittest.main()

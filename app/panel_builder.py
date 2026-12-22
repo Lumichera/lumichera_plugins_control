@@ -33,15 +33,25 @@ from app.artifacts import (
 from app.config import (
     CATALOG_TARGET_FORMAT,
     EXPAND_MODES,
+    EXPAND_TYPE_MODES,
     PUBLISHABLE_EXPAND_TYPES,
     REVOCATIONS_TARGET_FORMAT,
     REVOCATION_SCOPES,
     SIGNED_TARGET_SCHEMA_VERSION,
+    STORAGE_MIN_SERVICE_VERSION,
+    STORAGE_PROTOCOL_VERSION,
 )
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.ids import ITEM_ID_HINT, is_valid_item_id
+from app.manifest import (
+    ManifestValidationError,
+    normalize_storage_type,
+    normalize_transport,
+)
 from app.semver import (
+    compare_semver,
     parse_release_version,
+    parse_semver,
     parse_version_range_expr,
     version_sort_key,
 )
@@ -62,6 +72,58 @@ EXPECTED_PANEL_CONFIG_URLS = {
 
 _SHA1_LOWER_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# 精确指纹豁免：仅历史已签名目录中已批准的 example-plugin@1.0.0（FaceDetect + managed）。
+# 只放宽类型↔模式配对；Storage + external 永远不得借此通过。
+_LEGACY_CATALOG_EXEMPTIONS = (
+    {
+        "plugin_id": "example-plugin",
+        "repo": "Lumichera/example-plugin",
+        "type": "FaceDetect",
+        "version": "1.0.0",
+        "mode": "managed",
+        "commit_sha": "d1492f6a904c73ea43d61b25b9bef8866b3ba053",
+        "release_id": 464333270,
+        "artifacts": (
+            (
+                815977922,
+                1762,
+                "24be1e4aedb57ccf490342ff3a7d44fe43cdc74c3207635d2df64ec18e07e653",
+            ),
+        ),
+    },
+)
+
+
+def _is_legacy_catalog_exempt(
+    plugin_id: str,
+    repo: str,
+    plugin_type: str,
+    version: str,
+    mode: str,
+    commit_sha: str,
+    release_id: int,
+    artifacts: list[dict[str, Any]],
+) -> bool:
+    if plugin_type == "Storage":
+        return False
+    actual_artifacts = sorted(
+        (art.get("asset_id"), art.get("size"), art.get("sha256")) for art in artifacts
+    )
+    for fp in _LEGACY_CATALOG_EXEMPTIONS:
+        expected_artifacts = sorted(fp["artifacts"])
+        if (
+            plugin_id == fp["plugin_id"]
+            and repo == fp["repo"]
+            and plugin_type == fp["type"]
+            and version == fp["version"]
+            and mode == fp["mode"]
+            and commit_sha == fp["commit_sha"]
+            and release_id == fp["release_id"]
+            and actual_artifacts == expected_artifacts
+        ):
+            return True
+    return False
 
 
 class PanelBuildError(ValueError):
@@ -194,6 +256,39 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                     f"{v_prefix} ({ver_str}).mode 缺失或无效: {mode!r}（必须为 {' / '.join(EXPAND_MODES)}）"
                 )
 
+            is_storage = plugin_type == "Storage"
+            if is_storage:
+                if mode != "managed":
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).mode 无效: Storage 版本只允许 managed（收到 {mode!r}）"
+                    )
+                raw_storage_type = ver.get("storage_type")
+                try:
+                    norm_storage_type = normalize_storage_type(raw_storage_type)
+                except ManifestValidationError as exc:
+                    raise PanelBuildError(f"{v_prefix} ({ver_str}).storage_type 无效: {exc}") from exc
+                if raw_storage_type != norm_storage_type:
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).storage_type 必须为规范化小写类型: {norm_storage_type!r}"
+                    )
+                raw_spv = ver.get("storage_protocol_version")
+                if not isinstance(raw_spv, str) or raw_spv.strip() != STORAGE_PROTOCOL_VERSION:
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).storage_protocol_version 必须为字符串 {STORAGE_PROTOCOL_VERSION!r}"
+                    )
+                try:
+                    normalize_transport(ver.get("transport"))
+                except ManifestValidationError as exc:
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).transport 无效: {exc}"
+                    ) from exc
+            else:
+                for key in ("storage_type", "storage_protocol_version", "transport"):
+                    if key in ver:
+                        raise PanelBuildError(
+                            f"{v_prefix} ({ver_str}) 为非 Storage 版本，不得声明 {key}"
+                        )
+
             commit_sha = ver.get("commit_sha")
             if not isinstance(commit_sha, str) or not _SHA1_LOWER_RE.fullmatch(commit_sha):
                 raise PanelBuildError(f"{v_prefix} ({ver_str}).commit_sha 必须是 40 位小写十六进制 SHA-1")
@@ -238,7 +333,7 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                 except ArtifactValidationError as exc:
                     raise PanelBuildError(f"{a_prefix} ({filename}) 平台无效: {exc}") from exc
 
-                validate_service_version_bounds(
+                art_min, _art_max = validate_service_version_bounds(
                     art,
                     field_prefix=f"{a_prefix} ({filename})",
                     require_keys=True,
@@ -246,6 +341,22 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                     strict_release_semver=True,
                     error_cls=PanelBuildError,
                 )
+                if is_storage:
+                    if not art_min:
+                        raise PanelBuildError(
+                            f"{a_prefix} ({filename}).min_service_version 为必填项且不得为 null/空串"
+                        )
+                    try:
+                        art_min_sv = parse_release_version(art_min)
+                        floor_sv = parse_semver(STORAGE_MIN_SERVICE_VERSION)
+                    except ValueError as exc:
+                        raise PanelBuildError(
+                            f"{a_prefix} ({filename}).min_service_version 无效: {exc}"
+                        ) from exc
+                    if compare_semver(art_min_sv, floor_sv) < 0:
+                        raise PanelBuildError(
+                            f"{a_prefix} ({filename}).min_service_version ({art_min}) 不得低于 {STORAGE_MIN_SERVICE_VERSION}"
+                        )
 
                 try:
                     validate_file_size(art.get("size"))
@@ -262,6 +373,31 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                 validate_artifacts_no_overlap(artifacts, allow_null_bounds=True)
             except ArtifactValidationError as exc:
                 raise PanelBuildError(f"{v_prefix} ({ver_str}) 制品区间交叠: {exc}") from exc
+
+            required_mode = EXPAND_TYPE_MODES[plugin_type]
+            if mode != required_mode:
+                legacy_ok = (
+                    plugin_type != "Storage"
+                    and mode == "managed"
+                    and _is_legacy_catalog_exempt(
+                        plugin_id,
+                        repo,
+                        plugin_type,
+                        ver_str,
+                        mode,
+                        commit_sha,
+                        release_id,
+                        artifacts,
+                    )
+                )
+                if not legacy_ok:
+                    if plugin_type != "Storage" and mode == "managed":
+                        raise PanelBuildError(
+                            f"{v_prefix} ({ver_str}) 类型 {plugin_type} 不得使用 managed（ErrManagedNonStorage）"
+                        )
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}) 类型 {plugin_type} 必须使用 {required_mode} 模式（收到 {mode!r}）"
+                    )
 
             version_count += 1
             artifact_count += len(artifacts)
@@ -504,6 +640,18 @@ def _check_report_signed_identity(
             return f"release.{field} 与签名目录不一致"
     if rep["type"] != cat_plugin["type"] or rep["mode"] != cat_ver["mode"] or rep["channel"] != cat_ver["channel"]:
         return "验包报告的 type、mode 或 channel 与签名目录不一致"
+
+    for key in ("storage_type", "storage_protocol_version", "transport"):
+        rep_val = rep.get(key)
+        cat_val = cat_ver.get(key)
+        if key == "transport" and rep_val is not None and cat_val is not None:
+            try:
+                rep_val = normalize_transport(rep_val)
+                cat_val = normalize_transport(cat_val)
+            except ManifestValidationError:
+                return f"验包报告或签名目录的 {key} 无效"
+        if rep_val != cat_val:
+            return f"验包报告的 {key} 与签名目录不一致"
 
     cat_arts = {a["file"]: a for a in cat_ver["artifacts"]}
     rep_arts_list = rep["artifacts"]

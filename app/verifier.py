@@ -33,6 +33,7 @@ from app.artifacts import (
 from app.config import (
     EXPAND_MODES,
     EXPAND_PACKAGE_MAX_BYTES,
+    EXPAND_TYPE_MODES,
     INSPECTION_RULE_VERSION,
     PUBLISHABLE_EXPAND_TYPES,
     RELEASE_ASSETS_SCHEMA_VERSION,
@@ -40,7 +41,11 @@ from app.config import (
 )
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.ids import ITEM_ID_HINT, is_valid_item_id
-from app.manifest import ManifestValidationError, inspect_expand_zip
+from app.manifest import (
+    ManifestValidationError,
+    inspect_expand_zip,
+    normalize_transport,
+)
 from app.semver import parse_release_tag, parse_release_version
 
 _HASH_CHUNK_SIZE = 1024 * 1024
@@ -314,6 +319,14 @@ def verify_release(
             f"预期运行模式 {expected_mode!r} 不合法，可选: {', '.join(EXPAND_MODES)}",
             field_name="expected_mode",
         )
+    if expected_type in EXPAND_TYPE_MODES and expected_mode in EXPAND_MODES:
+        required_mode = EXPAND_TYPE_MODES[expected_type]
+        if expected_mode != required_mode:
+            _add_error(
+                "EXPECTED_TYPE_MODE_MISMATCH",
+                f"能力类型 {expected_type} 只允许 {required_mode} 模式（收到 {expected_mode}）",
+                field_name="expected_mode",
+            )
 
     valid_repo = ""
     raw_repo = context.repo or ""
@@ -541,6 +554,10 @@ def verify_release(
                     command_exact_match = inspection.command_exact_match
                     command_has_unix_exec_bit = inspection.command_has_unix_exec_bit
                     art_warnings.extend(inspection.warnings)
+                    if package_root:
+                        art_warnings.append(
+                            f"manifest.json 位于单层顶层目录 '{package_root}/'；官方 Registry 自动发现要求 ZIP 根目录布局，建议将 manifest.json 移至 ZIP 根目录"
+                        )
 
                     # 校验包内 manifest.version 遵循官方发布无 v、无 +build 规则
                     try:
@@ -573,7 +590,18 @@ def verify_release(
                     if canonical_manifest is None:
                         canonical_manifest = manifest
                     else:
-                        for key in ("id", "type", "version", "mode", "schema_version", "protocol_version", "name"):
+                        for key in (
+                            "id",
+                            "type",
+                            "version",
+                            "mode",
+                            "schema_version",
+                            "protocol_version",
+                            "name",
+                            "storage_type",
+                            "storage_protocol_version",
+                            "transport",
+                        ):
                             if manifest.get(key) != canonical_manifest.get(key):
                                 _art_err(
                                     "CROSS_ARTIFACT_METADATA_MISMATCH",
@@ -685,6 +713,21 @@ def verify_release(
         "author": manifest_meta.get("author", ""),
         "homepage": manifest_meta.get("homepage", ""),
         "protocol_version": manifest_meta.get("protocol_version", ""),
+        **(
+            {"storage_type": manifest_meta["storage_type"]}
+            if manifest_meta.get("storage_type")
+            else {}
+        ),
+        **(
+            {"storage_protocol_version": manifest_meta["storage_protocol_version"]}
+            if manifest_meta.get("storage_protocol_version")
+            else {}
+        ),
+        **(
+            {"transport": dict(manifest_meta["transport"])}
+            if manifest_meta.get("transport")
+            else {}
+        ),
         "release": {
             "repo": valid_repo or context.repo,
             "commit_sha": valid_commit_sha,
@@ -840,7 +883,7 @@ def _build_public_verification_output(raw: dict[str, Any], *, from_public_summar
         error_count = len(raw_errors)
         warning_count = len(raw_warnings)
 
-    return {
+    output: dict[str, Any] = {
         "format": PUBLIC_VERIFICATION_FORMAT,
         "schema_version": VERIFICATION_REPORT_SCHEMA_VERSION,
         "rule_version": _optional_str_field(raw, "rule_version") or INSPECTION_RULE_VERSION,
@@ -878,6 +921,20 @@ def _build_public_verification_output(raw: dict[str, Any], *, from_public_summar
         "error_count": error_count,
         "warning_count": warning_count,
     }
+    for key in ("storage_type", "storage_protocol_version"):
+        val = raw.get(key)
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str):
+            raise ReleaseAssetsError(f"验包报告 {key} 必须是字符串")
+        output[key] = val
+    raw_transport = raw.get("transport")
+    if raw_transport is not None:
+        try:
+            output["transport"] = normalize_transport(raw_transport)
+        except ManifestValidationError as exc:
+            raise ReleaseAssetsError(f"验包报告 transport 无效: {exc}") from exc
+    return output
 
 
 def validate_public_verification_summary(summary: dict[str, Any]) -> dict[str, Any]:

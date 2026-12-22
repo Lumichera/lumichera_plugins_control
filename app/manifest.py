@@ -3,7 +3,8 @@
 与主程序文档 expand-manifest-spec.md 及源码 core/app/{manifest,compat,preflight}.go 对齐：
 - manifest.id == 商店 Id == app.toml 实例 id == 图标文件名
 - schema_version 固定 1，kind 固定 expand
-- type 须属于可发布能力类型（FaceDetect / ImageTextToVector / GeoDetect；禁止新发布 Backup）
+- type 须属于可发布能力类型（Storage / FaceDetect / ImageTextToVector / GeoDetect；禁止新发布 Backup）
+- 类型与运行模式配对：Storage 仅允许 managed，其余公开类型仅允许 external
 - name 非空且 UTF-8 编码 ≤32 字节；version 必填非空
 - mode 为 managed 或 external：
   - managed 强制 runtime.env_type ∈ {binary, venv, system} 与 runtime.command 非空；
@@ -18,6 +19,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import stat
 import struct
 import zipfile
@@ -36,12 +39,25 @@ from app.config import (
     EXPAND_PACKAGE_MAX_BYTES,
     EXPAND_SCHEMA_VERSION,
     EXPAND_SUPPORTED_PROTOCOL_VERSION,
+    EXPAND_TYPE_MODES,
     ICON_MAX_BYTES,
     PUBLISHABLE_EXPAND_TYPES,
+    STORAGE_CONFIG_SCHEMA_MAX_ALIASES,
+    STORAGE_CONFIG_SCHEMA_MAX_BYTES,
+    STORAGE_CONFIG_SCHEMA_MAX_DESCRIPTION_BYTES,
+    STORAGE_CONFIG_SCHEMA_MAX_ENUM_OPTIONS,
+    STORAGE_CONFIG_SCHEMA_MAX_FIELDS,
+    STORAGE_CONFIG_SCHEMA_MAX_GROUPS,
+    STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES,
+    STORAGE_CONFIG_SCHEMA_MAX_PATTERN_BYTES,
+    STORAGE_CONFIG_SCHEMA_RESERVED_KEY,
+    STORAGE_MIN_SERVICE_VERSION,
+    STORAGE_PROTOCOL_VERSION,
+    STORAGE_TRANSPORT,
 )
 from app.icons import IconValidationError, validate_icon_bytes
 from app.ids import ITEM_ID_HINT, is_valid_item_id
-from app.semver import is_valid_platform_token, validate_version_range
+from app.semver import compare_semver, is_valid_platform_token, parse_semver, validate_version_range
 
 DEFAULT_HEALTH_PATH = "/model/status"
 DEFAULT_HEALTH_INTERVAL_SEC = 15
@@ -75,6 +91,10 @@ _KNOWN_TOP_KEYS = frozenset(
         "health",
         "runtime",
         "models",
+        "storage_type",
+        "storage_protocol_version",
+        "transport",
+        "config_schema",
     }
 )
 
@@ -92,6 +112,75 @@ class ManifestValidationError(ValueError):
     """manifest.json 或扩展 ZIP 安装包不符合契约规范。"""
 
 
+_STORAGE_TYPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z", re.ASCII)
+_CONFIG_FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z", re.ASCII)
+_STORAGE_TRANSPORT_KEYS = frozenset(STORAGE_TRANSPORT)
+_STORAGE_FIELD_TYPES = frozenset(
+    {"string", "integer", "number", "boolean", "enum", "string_array"}
+)
+_STORAGE_LOCATION_ROLES = frozenset({"", "endpoint", "container", "prefix"})
+_STORAGE_LOCATION_CONTAINER_TYPES = frozenset({"string", "enum", "integer", "boolean"})
+_STORAGE_LOCATION_SCALAR_TYPES = frozenset({"string", "enum", "integer", "boolean"})
+_STORAGE_AUTH_MODES = frozenset({"", "none", "static", "oauth"})
+_STORAGE_VALIDATION_FORMATS = frozenset({"", "url", "uri", "hostname"})
+_STORAGE_CONFIG_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "driver_type",
+        "auth_mode",
+        "location_contract_version",
+        "location_guards",
+        "root",
+        "groups",
+        "fields",
+    }
+)
+_STORAGE_ROOT_KEYS = frozenset(
+    {"supported", "required", "label", "label_i18n", "description", "description_i18n", "placeholder"}
+)
+_STORAGE_GROUP_KEYS = frozenset({"id", "label", "label_i18n", "order", "collapsible"})
+_STORAGE_FIELD_KEYS = frozenset(
+    {
+        "key",
+        "aliases",
+        "type",
+        "required",
+        "default",
+        "secret",
+        "managed",
+        "location_role",
+        "location_case_insensitive",
+        "location_group",
+        "location_priority",
+        "location_root_fallback",
+        "validation",
+        "ui",
+    }
+)
+_STORAGE_GUARD_KEYS = frozenset({"id", "key", "aliases", "type", "case_insensitive"})
+_STORAGE_VALIDATION_KEYS = frozenset(
+    {"min", "max", "multiple_of", "min_length", "max_length", "pattern", "format", "enum_options"}
+)
+_STORAGE_ENUM_OPTION_KEYS = frozenset({"value", "label", "label_i18n"})
+_STORAGE_UI_KEYS = frozenset(
+    {
+        "group",
+        "order",
+        "widget",
+        "label",
+        "label_i18n",
+        "description",
+        "description_i18n",
+        "placeholder",
+        "visible_when",
+    }
+)
+_STORAGE_VISIBLE_WHEN_KEYS = frozenset({"field", "eq", "not_empty"})
+_STORAGE_LOCATION_FALLBACKS = frozenset(
+    {"", "never", "when_empty", "always", "when_endpoint_differs"}
+)
+
+
 @dataclass
 class ZipInspectionResult:
     manifest: dict[str, Any]
@@ -103,10 +192,79 @@ class ZipInspectionResult:
     checked_os_scope: list[str] = field(default_factory=list)
     command_exact_match: bool | None = None
     command_has_unix_exec_bit: bool | None = None
+    config_schema_sha256: str = ""
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_json_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def _is_json_scalar(value: Any) -> bool:
+    return isinstance(value, str) or isinstance(value, bool) or _is_json_number(value)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def normalize_storage_type(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ManifestValidationError("storage_type 必须是字符串")
+    norm = raw.strip().lower()
+    if not _STORAGE_TYPE_RE.fullmatch(norm):
+        raise ManifestValidationError(
+            f"storage_type 格式非法: {raw!r}（须匹配 ^[a-z][a-z0-9_-]{{0,63}}$）"
+        )
+    if norm == "local":
+        raise ManifestValidationError("storage_type 禁止为内置的 local")
+    return norm
+
+
+def normalize_storage_protocol_version(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ManifestValidationError("storage_protocol_version 必须是字符串")
+    if raw.strip() != STORAGE_PROTOCOL_VERSION:
+        raise ManifestValidationError(
+            f"不支持的 storage_protocol_version {raw!r}，当前仅支持 {STORAGE_PROTOCOL_VERSION!r}"
+        )
+    return STORAGE_PROTOCOL_VERSION
+
+
+def normalize_transport(raw: Any) -> dict[str, str]:
+    """规范化 transport 对象，仅允许 protocol/version/security 且固定为 grpc/1/mtls。"""
+    if not isinstance(raw, dict):
+        raise ManifestValidationError("transport 必须是对象 {protocol, version, security}")
+    keys = set(raw.keys())
+    missing = _STORAGE_TRANSPORT_KEYS - keys
+    unknown = keys - _STORAGE_TRANSPORT_KEYS
+    if missing:
+        raise ManifestValidationError(
+            f"transport 缺少字段: {', '.join(sorted(str(k) for k in missing))}"
+        )
+    if unknown:
+        raise ManifestValidationError(
+            f"transport 包含未知字段: {', '.join(sorted(str(k) for k in unknown))}"
+        )
+    out: dict[str, str] = {}
+    for key, expected in STORAGE_TRANSPORT.items():
+        value = raw.get(key)
+        if not isinstance(value, str):
+            raise ManifestValidationError(f"transport.{key} 必须是字符串")
+        norm = value.strip()
+        if key in {"protocol", "security"}:
+            norm = norm.lower()
+        if norm != expected:
+            raise ManifestValidationError(
+                f"transport.{key}={value!r} 非法，仅支持 {expected!r}（grpc/1/mtls）"
+            )
+        out[key] = expected
+    return out
 
 
 def is_valid_sha256_hex(raw: str) -> bool:
@@ -147,6 +305,629 @@ def _normalize_rel_path(raw: str, *, allow_dot: bool, field_name: str = "路径"
     return "/".join(cleaned)
 
 
+def _strict_json_loads(text: str, label: str) -> Any:
+    def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"JSON 对象键重复: {key!r}")
+            out[key] = value
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"JSON 禁止常量 {token}")
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_reject_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON 格式错误: {exc.msg}（第 {exc.lineno} 行）") from exc
+
+
+def _schema_fail(path: str, message: str) -> None:
+    raise ManifestValidationError(f"config_schema {path}: {message}")
+
+
+def _validate_schema_text_limits(path: str, scope: str, label: Any = "", placeholder: Any = "", description: Any = "") -> None:
+    for field_name, value, limit in (
+        ("label", label, STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES),
+        ("placeholder", placeholder, STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES),
+        ("description", description, STORAGE_CONFIG_SCHEMA_MAX_DESCRIPTION_BYTES),
+    ):
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            _schema_fail(path, f"{scope}.{field_name} 必须是字符串")
+        if _utf8_len(value) > limit:
+            _schema_fail(path, f"{scope}.{field_name} 超过 {limit} 字节")
+
+
+def _validate_schema_field_key(path: str, value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        _schema_fail(path, f"{field_name} 必须是字符串")
+    stripped = value.strip()
+    if not _CONFIG_FIELD_KEY_RE.fullmatch(stripped):
+        _schema_fail(path, f"{field_name}={value!r} 格式非法（须匹配 ^[a-z][a-z0-9_]{{0,63}}$）")
+    if stripped == STORAGE_CONFIG_SCHEMA_RESERVED_KEY:
+        _schema_fail(path, f"{field_name} 不得使用系统保留键 {STORAGE_CONFIG_SCHEMA_RESERVED_KEY!r}")
+    return stripped
+
+
+def _validate_config_schema_document(
+    doc: Any,
+    path: str,
+    *,
+    storage_type: str,
+    require_driver_type: bool,
+) -> None:
+    if not isinstance(doc, dict):
+        _schema_fail(path, "顶层必须是 JSON 对象")
+    unknown = sorted(key for key in doc if key not in _STORAGE_CONFIG_TOP_KEYS)
+    if unknown:
+        _schema_fail(path, f"包含未知顶层字段: {', '.join(repr(k) for k in unknown)}")
+
+    if not _is_strict_int(doc.get("schema_version")) or doc.get("schema_version") != 1:
+        _schema_fail(path, "schema_version 必须为整数 1")
+
+    driver_present = "driver_type" in doc and doc.get("driver_type") is not None
+    driver_raw = doc.get("driver_type")
+    if require_driver_type and not driver_present:
+        _schema_fail(path, "driver_type 为必填字段且必须与 storage_type 一致")
+    if driver_present:
+        if not isinstance(driver_raw, str):
+            _schema_fail(path, "driver_type 必须是字符串")
+        driver_norm = driver_raw.strip().lower()
+        if require_driver_type:
+            if driver_norm != storage_type:
+                _schema_fail(
+                    path, f"driver_type {driver_raw!r} 与 storage_type {storage_type!r} 不一致"
+                )
+        elif driver_norm and not _STORAGE_TYPE_RE.fullmatch(driver_norm):
+            _schema_fail(path, f"driver_type={driver_raw!r} 格式非法")
+
+    auth_mode_raw = doc.get("auth_mode", "")
+    if not isinstance(auth_mode_raw, str):
+        _schema_fail(path, "auth_mode 必须是字符串")
+    auth_mode = auth_mode_raw.strip().lower()
+    if auth_mode not in _STORAGE_AUTH_MODES:
+        _schema_fail(path, f"auth_mode={auth_mode_raw!r} 无效（仅允许 none/static/oauth）")
+
+    location_contract_version = doc.get("location_contract_version")
+    if location_contract_version is not None:
+        if (
+            not _is_strict_int(location_contract_version)
+            or location_contract_version not in {0, 1}
+        ):
+            _schema_fail(path, "location_contract_version 必须为 0 或 1")
+
+    root = doc.get("root")
+    if root is not None:
+        if not isinstance(root, dict):
+            _schema_fail(path, "root 必须是对象")
+        unknown_root = sorted(key for key in root if key not in _STORAGE_ROOT_KEYS)
+        if unknown_root:
+            _schema_fail(path, f"root 包含未知字段: {', '.join(repr(k) for k in unknown_root)}")
+        for key in ("supported", "required"):
+            if key in root and not isinstance(root[key], bool):
+                _schema_fail(path, f"root.{key} 必须是布尔值")
+        for key in ("label_i18n", "description_i18n"):
+            if key in root and not isinstance(root[key], str):
+                _schema_fail(path, f"root.{key} 必须是字符串")
+        _validate_schema_text_limits(
+            path,
+            "root",
+            root.get("label"),
+            root.get("placeholder"),
+            root.get("description"),
+        )
+
+    groups = doc.get("groups")
+    group_ids: set[str] = set()
+    if groups is not None:
+        if not isinstance(groups, list):
+            _schema_fail(path, "groups 必须是数组")
+        if len(groups) > STORAGE_CONFIG_SCHEMA_MAX_GROUPS:
+            _schema_fail(
+                path, f"groups 数量 {len(groups)} 超过上限 {STORAGE_CONFIG_SCHEMA_MAX_GROUPS}"
+            )
+        for idx, group in enumerate(groups):
+            scope = f"groups[{idx}]"
+            if not isinstance(group, dict):
+                _schema_fail(path, f"{scope} 必须是对象")
+            unknown_group = sorted(key for key in group if key not in _STORAGE_GROUP_KEYS)
+            if unknown_group:
+                _schema_fail(path, f"{scope} 包含未知字段: {', '.join(repr(k) for k in unknown_group)}")
+            gid = group.get("id")
+            if not isinstance(gid, str) or not gid.strip():
+                _schema_fail(path, f"{scope}.id 必须是非空字符串")
+            gid = gid.strip()
+            if gid in group_ids:
+                _schema_fail(path, f"groups 包含重复 id: {gid!r}")
+            group_ids.add(gid)
+            if "label" in group:
+                if not isinstance(group["label"], str):
+                    _schema_fail(path, f"{scope}.label 必须是字符串")
+                if _utf8_len(group["label"]) > STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES:
+                    _schema_fail(
+                        path,
+                        f"{scope}.label 超过 {STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES} 字节",
+                    )
+            if "label_i18n" in group and not isinstance(group["label_i18n"], str):
+                _schema_fail(path, f"{scope}.label_i18n 必须是字符串")
+            if "order" in group and not _is_strict_int(group["order"]):
+                _schema_fail(path, f"{scope}.order 必须是整数")
+            if "collapsible" in group and not isinstance(group["collapsible"], bool):
+                _schema_fail(path, f"{scope}.collapsible 必须是布尔值")
+
+    fields = doc.get("fields")
+    if fields is None:
+        fields = []
+    if not isinstance(fields, list):
+        _schema_fail(path, "fields 必须是数组")
+    if len(fields) > STORAGE_CONFIG_SCHEMA_MAX_FIELDS:
+        _schema_fail(path, f"fields 数量 {len(fields)} 超过上限 {STORAGE_CONFIG_SCHEMA_MAX_FIELDS}")
+
+    field_index: dict[str, dict[str, Any]] = {}
+    used_keys: dict[str, str] = {}
+    location_groups: dict[str, list[dict[str, Any]]] = {}
+    used_v1_metadata = bool(doc.get("location_guards"))
+    endpoint_seen = False
+    prefix_seen = False
+
+    for idx, field_doc in enumerate(fields):
+        scope = f"fields[{idx}]"
+        if not isinstance(field_doc, dict):
+            _schema_fail(path, f"{scope} 必须是对象")
+        unknown_field = sorted(key for key in field_doc if key not in _STORAGE_FIELD_KEYS)
+        if unknown_field:
+            _schema_fail(path, f"{scope} 包含未知字段: {', '.join(repr(k) for k in unknown_field)}")
+
+        key = _validate_schema_field_key(path, field_doc.get("key"), f"{scope}.key")
+        lower_key = key.lower()
+        if lower_key in used_keys:
+            _schema_fail(path, f"{scope}.key {key!r} 与字段 {used_keys[lower_key]!r} 冲突（大小写不敏感）")
+        used_keys[lower_key] = key
+        scope = f"field {key!r}"
+
+        aliases_raw = field_doc.get("aliases")
+        aliases: list[str] = []
+        if aliases_raw is not None:
+            if not isinstance(aliases_raw, list):
+                _schema_fail(path, f"{scope}.aliases 必须是字符串数组")
+            if len(aliases_raw) > STORAGE_CONFIG_SCHEMA_MAX_ALIASES:
+                _schema_fail(
+                    path,
+                    f"{scope}.aliases 数量 {len(aliases_raw)} 超过上限 {STORAGE_CONFIG_SCHEMA_MAX_ALIASES}",
+                )
+            for a_idx, alias_raw in enumerate(aliases_raw):
+                if not isinstance(alias_raw, str):
+                    _schema_fail(path, f"{scope}.aliases[{a_idx}] 必须是字符串")
+                alias = alias_raw.strip()
+                if not alias or not _CONFIG_FIELD_KEY_RE.fullmatch(alias.lower()):
+                    _schema_fail(path, f"{scope}.aliases[{a_idx}]={alias_raw!r} 格式非法")
+                if alias.lower() == STORAGE_CONFIG_SCHEMA_RESERVED_KEY:
+                    _schema_fail(path, f"{scope}.aliases 不得使用系统保留键 {alias!r}")
+                if alias.lower() in used_keys:
+                    _schema_fail(
+                        path,
+                        f"{scope}.aliases[{a_idx}]={alias!r} 与 {used_keys[alias.lower()]!r} 冲突",
+                    )
+                used_keys[alias.lower()] = key
+                aliases.append(alias)
+
+        field_type_raw = field_doc.get("type")
+        if not isinstance(field_type_raw, str):
+            _schema_fail(path, f"{scope}.type 必须是字符串")
+        field_type = field_type_raw.strip().lower()
+        if field_type not in _STORAGE_FIELD_TYPES:
+            _schema_fail(path, f"{scope}.type={field_type_raw!r} 无效")
+        if field_type == "enum" and isinstance(field_doc.get("default"), list):
+            _schema_fail(path, f"{scope}.default 类型与 enum 不匹配")
+
+        required = field_doc.get("required", False)
+        if not isinstance(required, bool):
+            _schema_fail(path, f"{scope}.required 必须是布尔值")
+
+        secret = field_doc.get("secret", False)
+        if not isinstance(secret, bool):
+            _schema_fail(path, f"{scope}.secret 必须是布尔值")
+
+        managed_raw = field_doc.get("managed", "")
+        if managed_raw is None:
+            managed_raw = ""
+        if not isinstance(managed_raw, str):
+            _schema_fail(path, f"{scope}.managed 必须是字符串")
+        managed = managed_raw.strip().lower()
+        if managed not in {"", "oauth"}:
+            _schema_fail(path, f"{scope}.managed={managed_raw!r} 无效（仅允许 oauth）")
+        if secret and managed == "oauth":
+            _schema_fail(path, f"{scope} 不得同时声明 secret=true 与 managed=oauth")
+
+        location_role_raw = field_doc.get("location_role", "")
+        if location_role_raw is None:
+            location_role_raw = ""
+        if not isinstance(location_role_raw, str):
+            _schema_fail(path, f"{scope}.location_role 必须是字符串")
+        location_role = location_role_raw.strip().lower()
+        if location_role not in _STORAGE_LOCATION_ROLES:
+            _schema_fail(path, f"{scope}.location_role={location_role_raw!r} 无效")
+        if location_role in {"endpoint", "prefix"} and field_type != "string":
+            _schema_fail(path, f"{scope} 的 location_role={location_role!r} 仅允许 type=string")
+        if location_role == "endpoint":
+            if endpoint_seen:
+                _schema_fail(path, f"{scope} 重复声明 location_role=endpoint（最多 1 个）")
+            endpoint_seen = True
+        elif location_role == "prefix":
+            if prefix_seen:
+                _schema_fail(path, f"{scope} 重复声明 location_role=prefix（最多 1 个）")
+            prefix_seen = True
+        if location_role == "container" and field_type not in _STORAGE_LOCATION_CONTAINER_TYPES:
+            _schema_fail(
+                path,
+                f"{scope} 的 location_role=container 仅允许标量类型 string/enum/integer/boolean",
+            )
+
+        if "location_case_insensitive" in field_doc and not isinstance(
+            field_doc["location_case_insensitive"], bool
+        ):
+            _schema_fail(path, f"{scope}.location_case_insensitive 必须是布尔值")
+
+        location_group = field_doc.get("location_group")
+        location_priority = field_doc.get("location_priority")
+        has_group = location_group is not None
+        has_priority = location_priority is not None
+        if has_group:
+            location_group = _validate_schema_field_key(
+                path, location_group, f"{scope}.location_group"
+            )
+            if location_role != "container":
+                _schema_fail(path, f"{scope} 声明 location_group 时 location_role 必须为 container")
+        if has_priority and not _is_strict_int(location_priority):
+            _schema_fail(path, f"{scope}.location_priority 必须是整数")
+        if has_group != has_priority:
+            _schema_fail(path, f"{scope} 必须同时声明 location_group 与 location_priority")
+        if has_group:
+            used_v1_metadata = True
+            location_groups.setdefault(str(location_group), []).append(
+                {"key": key, "type": field_type, "priority": int(location_priority)}
+            )
+
+        fallback_raw = field_doc.get("location_root_fallback", "")
+        if fallback_raw is None:
+            fallback_raw = ""
+        if not isinstance(fallback_raw, str):
+            _schema_fail(path, f"{scope}.location_root_fallback 必须是字符串")
+        fallback = fallback_raw.strip().lower()
+        if fallback not in _STORAGE_LOCATION_FALLBACKS:
+            _schema_fail(path, f"{scope}.location_root_fallback={fallback_raw!r} 无效")
+        if fallback:
+            used_v1_metadata = True
+            if location_role == "endpoint":
+                if fallback not in {"never", "when_empty"}:
+                    _schema_fail(
+                        path,
+                        f"{scope}.location_root_fallback={fallback!r} 仅允许 never / when_empty",
+                    )
+            elif location_role == "prefix":
+                if fallback not in {"always", "when_endpoint_differs", "never"}:
+                    _schema_fail(
+                        path,
+                        f"{scope}.location_root_fallback={fallback!r} 仅允许 always / when_endpoint_differs / never",
+                    )
+            else:
+                _schema_fail(
+                    path,
+                    f"{scope} 声明 location_root_fallback 时 location_role 必须为 endpoint 或 prefix",
+                )
+
+        validation = field_doc.get("validation")
+        enum_options: list[str] = []
+        pattern_re = None
+        min_length = max_length = None
+        min_value = max_value = None
+        multiple_of = None
+        if validation is not None:
+            if not isinstance(validation, dict):
+                _schema_fail(path, f"{scope}.validation 必须是对象")
+            unknown_validation = sorted(key for key in validation if key not in _STORAGE_VALIDATION_KEYS)
+            if unknown_validation:
+                _schema_fail(
+                    path,
+                    f"{scope}.validation 包含未知字段: {', '.join(repr(k) for k in unknown_validation)}",
+                )
+            if "min" in validation and validation["min"] is not None:
+                if not _is_json_number(validation["min"]):
+                    _schema_fail(path, f"{scope}.validation.min 必须是数字")
+                min_value = float(validation["min"])
+            if "max" in validation and validation["max"] is not None:
+                if not _is_json_number(validation["max"]):
+                    _schema_fail(path, f"{scope}.validation.max 必须是数字")
+                max_value = float(validation["max"])
+            if min_value is not None and max_value is not None and min_value > max_value:
+                _schema_fail(path, f"{scope}.validation.min 不能大于 max")
+            if "multiple_of" in validation and validation["multiple_of"] is not None:
+                if not _is_strict_int(validation["multiple_of"]) or validation["multiple_of"] <= 0:
+                    _schema_fail(path, f"{scope}.validation.multiple_of 必须是正整数")
+                multiple_of = int(validation["multiple_of"])
+            for bound_key in ("min_length", "max_length"):
+                if bound_key in validation and validation[bound_key] is not None:
+                    value = validation[bound_key]
+                    if not _is_strict_int(value) or value < 0:
+                        _schema_fail(path, f"{scope}.validation.{bound_key} 必须是 >= 0 的整数")
+            if validation.get("min_length") is not None and validation.get("max_length") is not None:
+                if validation["min_length"] > validation["max_length"]:
+                    _schema_fail(path, f"{scope}.validation.min_length 不能大于 max_length")
+            min_length = validation.get("min_length")
+            max_length = validation.get("max_length")
+            if validation.get("pattern") is not None:
+                pattern_raw = validation["pattern"]
+                if not isinstance(pattern_raw, str):
+                    _schema_fail(path, f"{scope}.validation.pattern 必须是字符串")
+                if _utf8_len(pattern_raw) > STORAGE_CONFIG_SCHEMA_MAX_PATTERN_BYTES:
+                    _schema_fail(
+                        path,
+                        f"{scope}.validation.pattern 超过 {STORAGE_CONFIG_SCHEMA_MAX_PATTERN_BYTES} 字节",
+                    )
+                try:
+                    pattern_re = re.compile(pattern_raw)
+                except re.error as exc:
+                    _schema_fail(path, f"{scope}.validation.pattern 不是合法正则: {exc}")
+            if validation.get("format") is not None:
+                format_raw = validation["format"]
+                if not isinstance(format_raw, str):
+                    _schema_fail(path, f"{scope}.validation.format 必须是字符串")
+                if format_raw.strip().lower() not in _STORAGE_VALIDATION_FORMATS:
+                    _schema_fail(path, f"{scope}.validation.format={format_raw!r} 无效")
+            options_raw = validation.get("enum_options")
+            if options_raw is not None:
+                if not isinstance(options_raw, list):
+                    _schema_fail(path, f"{scope}.validation.enum_options 必须是数组")
+                if len(options_raw) > STORAGE_CONFIG_SCHEMA_MAX_ENUM_OPTIONS:
+                    _schema_fail(
+                        path,
+                        f"{scope}.validation.enum_options 数量 {len(options_raw)} 超过上限 {STORAGE_CONFIG_SCHEMA_MAX_ENUM_OPTIONS}",
+                    )
+                seen_options: set[str] = set()
+                for o_idx, option in enumerate(options_raw):
+                    o_scope = f"{scope}.validation.enum_options[{o_idx}]"
+                    if not isinstance(option, dict):
+                        _schema_fail(path, f"{o_scope} 必须是对象")
+                    unknown_option = sorted(key for key in option if key not in _STORAGE_ENUM_OPTION_KEYS)
+                    if unknown_option:
+                        _schema_fail(
+                            path, f"{o_scope} 包含未知字段: {', '.join(repr(k) for k in unknown_option)}"
+                        )
+                    opt_value = option.get("value")
+                    if not isinstance(opt_value, str) or not opt_value.strip():
+                        _schema_fail(path, f"{o_scope}.value 必须是非空字符串")
+                    if opt_value in seen_options:
+                        _schema_fail(path, f"{scope}.validation.enum_options 包含重复值 {opt_value!r}")
+                    seen_options.add(opt_value)
+                    enum_options.append(opt_value)
+                    if "label" in option and not isinstance(option["label"], str):
+                        _schema_fail(path, f"{o_scope}.label 必须是字符串")
+                    if isinstance(option.get("label"), str) and _utf8_len(option["label"]) > STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES:
+                        _schema_fail(
+                            path,
+                            f"{o_scope}.label 超过 {STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES} 字节",
+                        )
+                    if "label_i18n" in option and not isinstance(option["label_i18n"], str):
+                        _schema_fail(path, f"{o_scope}.label_i18n 必须是字符串")
+        if field_type == "enum" and not enum_options:
+            _schema_fail(path, f"{scope}.type=enum 时 validation.enum_options 必填且非空")
+
+        if "default" in field_doc and field_doc["default"] is not None:
+            default = field_doc["default"]
+            if field_type in {"string", "enum"}:
+                if not isinstance(default, str):
+                    _schema_fail(path, f"{scope}.default 必须是字符串")
+                if field_type == "enum" and enum_options and default not in enum_options:
+                    _schema_fail(path, f"{scope}.default 不在 enum_options 中")
+                if isinstance(min_length, int) and len(default) < min_length:
+                    _schema_fail(path, f"{scope}.default 长度小于 validation.min_length")
+                if isinstance(max_length, int) and len(default) > max_length:
+                    _schema_fail(path, f"{scope}.default 长度大于 validation.max_length")
+                if pattern_re is not None and pattern_re.search(default) is None:
+                    _schema_fail(path, f"{scope}.default 不匹配 validation.pattern")
+            elif field_type == "boolean":
+                if not isinstance(default, bool):
+                    _schema_fail(path, f"{scope}.default 必须是布尔值")
+            elif field_type in {"integer", "number"}:
+                if not _is_json_number(default):
+                    _schema_fail(path, f"{scope}.default 必须是数字")
+                if field_type == "integer" and (
+                    isinstance(default, float) and not default.is_integer()
+                ):
+                    _schema_fail(path, f"{scope}.default 必须是整数")
+                if min_value is not None and float(default) < min_value:
+                    _schema_fail(path, f"{scope}.default 小于 validation.min")
+                if max_value is not None and float(default) > max_value:
+                    _schema_fail(path, f"{scope}.default 大于 validation.max")
+                if multiple_of is not None and float(default) % multiple_of != 0:
+                    _schema_fail(path, f"{scope}.default 不是 validation.multiple_of 的倍数")
+            elif field_type == "string_array":
+                if not isinstance(default, list) or not all(isinstance(x, str) for x in default):
+                    _schema_fail(path, f"{scope}.default 必须是字符串数组")
+                if isinstance(min_length, int) and len(default) < min_length:
+                    _schema_fail(path, f"{scope}.default 元素数小于 validation.min_length")
+                if isinstance(max_length, int) and len(default) > max_length:
+                    _schema_fail(path, f"{scope}.default 元素数大于 validation.max_length")
+
+        ui = field_doc.get("ui")
+        if ui is not None:
+            if not isinstance(ui, dict):
+                _schema_fail(path, f"{scope}.ui 必须是对象")
+            unknown_ui = sorted(key for key in ui if key not in _STORAGE_UI_KEYS)
+            if unknown_ui:
+                _schema_fail(path, f"{scope}.ui 包含未知字段: {', '.join(repr(k) for k in unknown_ui)}")
+            if ui.get("group") is not None:
+                if not isinstance(ui["group"], str):
+                    _schema_fail(path, f"{scope}.ui.group 必须是字符串")
+                ui_group = ui["group"].strip()
+                if ui_group and ui_group not in group_ids:
+                    _schema_fail(path, f"{scope}.ui.group={ui_group!r} 引用了未定义的分组")
+            if "order" in ui and not _is_strict_int(ui["order"]):
+                _schema_fail(path, f"{scope}.ui.order 必须是整数")
+            if ui.get("widget") is not None and not isinstance(ui["widget"], str):
+                _schema_fail(path, f"{scope}.ui.widget 必须是字符串")
+            for i18n_key in ("label_i18n", "description_i18n"):
+                if ui.get(i18n_key) is not None and not isinstance(ui[i18n_key], str):
+                    _schema_fail(path, f"{scope}.ui.{i18n_key} 必须是字符串")
+            _validate_schema_text_limits(
+                path,
+                f"{scope}.ui",
+                ui.get("label"),
+                ui.get("placeholder"),
+                ui.get("description"),
+            )
+
+        field_index[lower_key] = {
+            "key": key,
+            "managed": managed,
+            "ui": ui if isinstance(ui, dict) else None,
+            "scope": scope,
+        }
+
+    if used_v1_metadata and location_contract_version != 1:
+        _schema_fail(
+            path,
+            "使用了 location 契约 v1 元数据（location_group/location_priority/location_root_fallback/location_guards）时必须声明 location_contract_version=1",
+        )
+    if location_contract_version not in (None, 0, 1):
+        _schema_fail(path, "location_contract_version 必须为 0 或 1")
+
+    for group_key, members in location_groups.items():
+        if len(members) < 2:
+            _schema_fail(
+                path,
+                f"location_group {group_key!r} 至少需要 2 个 container 字段（当前 {len(members)} 个）",
+            )
+        types = {m["type"] for m in members}
+        if len(types) > 1:
+            _schema_fail(path, f"location_group {group_key!r} 包含不一致的字段类型: {sorted(types)}")
+        priorities = [m["priority"] for m in members]
+        if len(set(priorities)) != len(priorities):
+            _schema_fail(path, f"location_group {group_key!r} 包含重复的 location_priority")
+
+    for lower_key, info in field_index.items():
+        ui = info["ui"]
+        if not ui:
+            continue
+        visible = ui.get("visible_when")
+        if visible is None:
+            continue
+        scope = f"{info['scope']}.ui.visible_when"
+        if not isinstance(visible, dict):
+            _schema_fail(path, f"{scope} 必须是对象")
+        unknown_vw = sorted(key for key in visible if key not in _STORAGE_VISIBLE_WHEN_KEYS)
+        if unknown_vw:
+            _schema_fail(path, f"{scope} 包含未知字段: {', '.join(repr(k) for k in unknown_vw)}")
+        target = visible.get("field")
+        if not isinstance(target, str) or not target.strip():
+            _schema_fail(path, f"{scope}.field 必填")
+        target_lower = target.strip().lower()
+        if target_lower == lower_key:
+            _schema_fail(path, f"{scope} 禁止自引用")
+        target_info = field_index.get(target_lower)
+        if target_info is None:
+            _schema_fail(path, f"{scope}.field={target!r} 引用了未定义字段")
+        if target_info["managed"] == "oauth":
+            _schema_fail(path, f"{scope}.field={target!r} 不得引用 managed 字段")
+        eq_present = "eq" in visible and visible.get("eq") is not None
+        not_empty = visible.get("not_empty")
+        if not eq_present and not_empty is None:
+            _schema_fail(path, f"{scope} 必须至少填写 eq 或 not_empty")
+        if not_empty is not None and not isinstance(not_empty, bool):
+            _schema_fail(path, f"{scope}.not_empty 必须是布尔值")
+        if eq_present and not _is_json_scalar(visible["eq"]):
+            _schema_fail(path, f"{scope}.eq 必须是 JSON 标量")
+
+    guards = doc.get("location_guards")
+    if guards is not None:
+        if not isinstance(guards, list):
+            _schema_fail(path, "location_guards 必须是数组")
+        if len(guards) > 16:
+            _schema_fail(path, f"location_guards 数量 {len(guards)} 超过上限 16")
+        guard_ids: set[str] = set()
+        guard_keys: set[str] = set()
+        for idx, guard in enumerate(guards):
+            g_scope = f"location_guards[{idx}]"
+            if not isinstance(guard, dict):
+                _schema_fail(path, f"{g_scope} 必须是对象")
+            unknown_guard = sorted(key for key in guard if key not in _STORAGE_GUARD_KEYS)
+            if unknown_guard:
+                _schema_fail(path, f"{g_scope} 包含未知字段: {', '.join(repr(k) for k in unknown_guard)}")
+            gid = _validate_schema_field_key(path, guard.get("id"), f"{g_scope}.id")
+            if gid.lower() in guard_ids:
+                _schema_fail(path, f"location_guards 包含重复 id: {gid!r}")
+            guard_ids.add(gid.lower())
+            g_key = _validate_schema_field_key(path, guard.get("key"), f"{g_scope}.key")
+            g_type = guard.get("type")
+            if not isinstance(g_type, str) or g_type.strip().lower() not in _STORAGE_LOCATION_SCALAR_TYPES:
+                _schema_fail(path, f"{g_scope}.type 必须是标量类型 string/enum/integer/boolean")
+            if "case_insensitive" in guard and not isinstance(guard["case_insensitive"], bool):
+                _schema_fail(path, f"{g_scope}.case_insensitive 必须是布尔值")
+            g_aliases = guard.get("aliases")
+            if g_aliases is not None:
+                if not isinstance(g_aliases, list):
+                    _schema_fail(path, f"{g_scope}.aliases 必须是字符串数组")
+                if len(g_aliases) > STORAGE_CONFIG_SCHEMA_MAX_ALIASES:
+                    _schema_fail(
+                        path,
+                        f"{g_scope}.aliases 数量 {len(g_aliases)} 超过上限 {STORAGE_CONFIG_SCHEMA_MAX_ALIASES}",
+                    )
+            else:
+                g_aliases = []
+            for k_raw in [g_key, *g_aliases]:
+                if not isinstance(k_raw, str):
+                    _schema_fail(path, f"{g_scope}.aliases 必须是字符串")
+                alias = k_raw.strip()
+                if not alias or not _CONFIG_FIELD_KEY_RE.fullmatch(alias.lower()):
+                    _schema_fail(path, f"{g_scope} key/alias {k_raw!r} 格式非法")
+                lower = alias.lower()
+                if lower == STORAGE_CONFIG_SCHEMA_RESERVED_KEY:
+                    _schema_fail(path, f"{g_scope} 不得声明保留键 {alias!r}")
+                if lower in used_keys:
+                    _schema_fail(path, f"{g_scope} key/alias {alias!r} 与普通字段冲突")
+                if lower in guard_keys:
+                    _schema_fail(path, f"{g_scope} key/alias {alias!r} 重复")
+                guard_keys.add(lower)
+
+
+def validate_config_schema_bytes(
+    raw: bytes,
+    path: str,
+    *,
+    storage_type: str,
+    require_driver_type: bool,
+) -> dict[str, Any]:
+    """严格校验 config.schema.json 原始字节并返回解析后的对象。"""
+    if len(raw) > STORAGE_CONFIG_SCHEMA_MAX_BYTES:
+        _schema_fail(path, f"文件体积超过 {STORAGE_CONFIG_SCHEMA_MAX_BYTES} 字节")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        _schema_fail(path, "禁止 UTF-8 BOM")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        _schema_fail(path, f"不是合法 UTF-8: {exc}")
+    if "\r" in text:
+        _schema_fail(path, "必须统一使用 LF 换行（禁止 CR）")
+    try:
+        doc = _strict_json_loads(text, path)
+    except ValueError as exc:
+        _schema_fail(path, f"不是严格 JSON: {exc}")
+    _validate_config_schema_document(
+        doc,
+        path,
+        storage_type=storage_type,
+        require_driver_type=require_driver_type,
+    )
+    return doc
+
+
 def _validate_health_int(
     value: Any,
     field_name: str,
@@ -167,21 +948,34 @@ def _validate_health_int(
     return int(value)
 
 
-def _validate_health(raw: Any) -> dict[str, Any]:
+def _validate_health(raw: Any, *, is_storage: bool = False) -> dict[str, Any]:
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
         raise ManifestValidationError("health 必须是对象")
 
     raw_path = raw.get("path")
-    if raw_path is None or raw_path == "":
-        path = DEFAULT_HEALTH_PATH
-    elif isinstance(raw_path, str):
-        path = raw_path.strip() or DEFAULT_HEALTH_PATH
+    path = ""
+    if is_storage:
+        if raw_path is None:
+            path = ""
+        elif isinstance(raw_path, str):
+            if raw_path.strip():
+                raise ManifestValidationError(
+                    "Storage 的 health.path 必须省略或为空字符串（gRPC 探活不使用 HTTP 路径）"
+                )
+            path = ""
+        else:
+            raise ManifestValidationError("health.path 必须是字符串")
     else:
-        raise ManifestValidationError("health.path 必须是字符串")
-    if not path.startswith("/"):
-        raise ManifestValidationError("health.path 必须以 '/' 开头")
+        if raw_path is None or raw_path == "":
+            path = DEFAULT_HEALTH_PATH
+        elif isinstance(raw_path, str):
+            path = raw_path.strip() or DEFAULT_HEALTH_PATH
+        else:
+            raise ManifestValidationError("health.path 必须是字符串")
+        if not path.startswith("/"):
+            raise ManifestValidationError("health.path 必须以 '/' 开头")
 
     interval_sec = _validate_health_int(
         raw.get("interval_sec"),
@@ -201,12 +995,17 @@ def _validate_health(raw: Any) -> dict[str, Any]:
         DEFAULT_HEALTH_READY_TIMEOUT_SEC,
         MAX_HEALTH_READY_TIMEOUT_SEC,
     )
-    return {
-        "path": path,
-        "interval_sec": interval_sec,
-        "timeout_sec": timeout_sec,
-        "ready_timeout_sec": ready_timeout_sec,
-    }
+    result: dict[str, Any] = {}
+    if path:
+        result["path"] = path
+    result.update(
+        {
+            "interval_sec": interval_sec,
+            "timeout_sec": timeout_sec,
+            "ready_timeout_sec": ready_timeout_sec,
+        }
+    )
+    return result
 
 
 def _validate_platform_list(raw: Any, field_name: str) -> list[str]:
@@ -274,7 +1073,31 @@ def _validate_string_list(raw: Any, field_name: str) -> list[str]:
     return list(raw)
 
 
-def _validate_runtime(raw: Any, mode: str) -> dict[str, Any] | None:
+def _validate_storage_runtime_args(
+    args: list[str], *, field_name: str, require_bootstrap: bool
+) -> None:
+    for arg in args:
+        low = arg.strip().lower()
+        if "${token}" in low:
+            raise ManifestValidationError(f"{field_name} 禁止包含 ${{TOKEN}}: {arg!r}")
+        if low in {"--token", "-token"} or low.startswith(("--token=", "-token=")):
+            raise ManifestValidationError(f"{field_name} 禁止旧 REST 参数 {arg!r}")
+        if "${service_url}" in low:
+            raise ManifestValidationError(f"{field_name} 禁止包含 ${{SERVICE_URL}}: {arg!r}")
+        if low == "--service-url" or low.startswith("--service-url="):
+            raise ManifestValidationError(f"{field_name} 禁止旧 REST 参数 {arg!r}")
+        if low == "--register" or low.startswith("--register="):
+            raise ManifestValidationError(f"{field_name} 禁止旧 REST 参数 {arg!r}")
+    if require_bootstrap:
+        if "--bootstrap-stdin" not in [a.strip() for a in args]:
+            raise ManifestValidationError(f"{field_name} 必须包含 --bootstrap-stdin")
+        if not any("${PORT}" in a for a in args):
+            raise ManifestValidationError(f"{field_name} 必须包含 ${{PORT}} 占位符")
+    elif any("${PORT}" in a for a in args):
+        raise ManifestValidationError(f"{field_name} 禁止包含 ${{PORT}}")
+
+
+def _validate_runtime(raw: Any, mode: str, *, is_storage: bool = False) -> dict[str, Any] | None:
     if raw is None:
         if mode == "external":
             return None
@@ -336,6 +1159,8 @@ def _validate_runtime(raw: Any, mode: str) -> dict[str, Any] | None:
                 raise ManifestValidationError(
                     "managed 扩展禁止在 runtime.args 中传入 --service-url（托管模式禁止反向注册，以免与 Supervisor 冲突）"
                 )
+    if is_storage:
+        _validate_storage_runtime_args(args, field_name="runtime.args", require_bootstrap=True)
 
     raw_workdir = raw.get("workdir", "")
     if raw_workdir is None:
@@ -378,14 +1203,22 @@ def _validate_runtime(raw: Any, mode: str) -> dict[str, Any] | None:
         )
 
     check_args = _validate_string_list(raw.get("check_args"), "runtime.check_args")
+    if is_storage:
+        _validate_storage_runtime_args(
+            check_args, field_name="runtime.check_args", require_bootstrap=False
+        )
 
     raw_auto_start = raw.get("auto_start")
+    if is_storage and "auto_start" in raw and raw_auto_start is None:
+        raise ManifestValidationError("Storage 的 runtime.auto_start 必须是布尔值")
     if raw_auto_start is None:
         auto_start: bool | None = DEFAULT_AUTO_START if mode == "managed" else None
     elif isinstance(raw_auto_start, bool):
         auto_start = raw_auto_start
     else:
         raise ManifestValidationError("runtime.auto_start 必须是布尔值")
+    if is_storage and raw_auto_start is False:
+        raise ManifestValidationError("Storage 的 runtime.auto_start 不得显式设为 false")
 
     if mode == "external":
         out_ext: dict[str, Any] = {}
@@ -600,9 +1433,66 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
             f"mode 无效: '{mode}'，必须是 {' 或 '.join(EXPAND_MODES)}"
         )
 
+    is_storage = expand_type == "Storage"
+    if is_storage and mode != "managed":
+        raise ManifestValidationError(
+            f"Storage 类型仅支持 managed 模式（收到 {mode!r}）"
+        )
+    if not is_storage and mode == "managed":
+        raise ManifestValidationError(
+            f"ErrManagedNonStorage: 非 Storage 类型 {expand_type} 不得声明 managed（请使用 external）"
+        )
+
+    if "storage_drivers" in raw:
+        raise ManifestValidationError("旧字段 storage_drivers 不再接受，请改用 storage_type")
+
+    storage_type = ""
+    storage_protocol_version = ""
+    transport: dict[str, str] | None = None
+    config_schema = ""
+    if is_storage:
+        storage_type = normalize_storage_type(raw.get("storage_type"))
+        storage_protocol_version = normalize_storage_protocol_version(
+            raw.get("storage_protocol_version")
+        )
+        transport = normalize_transport(raw.get("transport"))
+        if "config_schema" in raw and raw.get("config_schema") is not None:
+            raw_schema = raw.get("config_schema")
+            if not isinstance(raw_schema, str) or not raw_schema.strip():
+                raise ManifestValidationError("config_schema 必须是非空字符串路径")
+            if raw_schema.strip().endswith(("/", "\\")):
+                raise ManifestValidationError("config_schema 必须指向包内文件路径")
+            config_schema = _normalize_rel_path(
+                raw_schema.strip(), allow_dot=False, field_name="config_schema"
+            )
+    else:
+        for key in ("storage_type", "storage_protocol_version", "transport"):
+            if key in raw:
+                raise ManifestValidationError(f"非 Storage 插件不得声明 {key}")
+        if "config_schema" in raw:
+            raise ManifestValidationError("external 插件不得声明 config_schema")
+
     compatibility = _validate_compatibility(raw.get("compatibility"))
-    health = _validate_health(raw.get("health"))
-    runtime = _validate_runtime(raw.get("runtime"), mode)
+    if is_storage:
+        compat_min = compatibility.get("min_service_version") or ""
+        if not compat_min:
+            raise ManifestValidationError(
+                f"Storage 必须声明 compatibility.min_service_version 且不低于 {STORAGE_MIN_SERVICE_VERSION}"
+            )
+        try:
+            min_sv = parse_semver(compat_min)
+            floor_sv = parse_semver(STORAGE_MIN_SERVICE_VERSION)
+        except ValueError as exc:
+            raise ManifestValidationError(
+                f"Storage compatibility.min_service_version 无效: {exc}"
+            ) from exc
+        if compare_semver(min_sv, floor_sv) < 0:
+            raise ManifestValidationError(
+                f"Storage 的 compatibility.min_service_version ({compat_min}) 不得低于 {STORAGE_MIN_SERVICE_VERSION}"
+            )
+
+    health = _validate_health(raw.get("health"), is_storage=is_storage)
+    runtime = _validate_runtime(raw.get("runtime"), mode, is_storage=is_storage)
     models = _validate_models(raw.get("models"), mode)
 
     out: dict[str, Any] = {
@@ -619,6 +1509,12 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
         "protocol_version": protocol_version,
         "mode": mode,
     }
+    if is_storage:
+        out["storage_type"] = storage_type
+        out["storage_protocol_version"] = storage_protocol_version
+        out["transport"] = transport
+        if config_schema:
+            out["config_schema"] = config_schema
     if compatibility:
         out["compatibility"] = compatibility
     out["health"] = health
@@ -658,9 +1554,11 @@ def default_manifest(
     description: str = "",
     icon: str = "",
     protocol_version: str = EXPAND_SUPPORTED_PROTOCOL_VERSION,
-    mode: str = "managed",
+    mode: str = "",
+    storage_type: str = "acme",
+    config_schema: str = "",
     env_type: str = "binary",
-    command: str = "bin/worker.exe",
+    command: str = "",
     args: list[str] | None = None,
     workdir: str = ".",
     env: dict[str, str] | None = None,
@@ -670,7 +1568,9 @@ def default_manifest(
     compatibility: dict[str, Any] | None = None,
     models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """生成符合新版 schema_version 1 的 manifest 模板字典。"""
+    """生成符合新版 schema_version 1 的类型感知 manifest 模板字典。"""
+    is_storage = expand_type == "Storage"
+    resolved_mode = mode or ("managed" if is_storage else "external")
     doc: dict[str, Any] = {
         "schema_version": EXPAND_SCHEMA_VERSION,
         "id": expand_id,
@@ -683,41 +1583,80 @@ def default_manifest(
         "description": description,
         "icon": icon,
         "protocol_version": protocol_version or EXPAND_SUPPORTED_PROTOCOL_VERSION,
-        "mode": mode,
     }
-    if compatibility is not None:
-        if compatibility:
-            doc["compatibility"] = dict(compatibility)
-    elif mode == "managed":
-        doc["compatibility"] = {
-            "os": ["windows"],
-            "arch": ["amd64"],
-            "min_service_version": "1.4.0",
+    if is_storage:
+        norm_storage = storage_type.strip().lower() or "acme"
+        doc["storage_protocol_version"] = STORAGE_PROTOCOL_VERSION
+        doc["storage_type"] = norm_storage
+        if config_schema:
+            doc["config_schema"] = config_schema
+        doc["mode"] = resolved_mode
+        if compatibility is not None:
+            if compatibility:
+                doc["compatibility"] = dict(compatibility)
+        else:
+            doc["compatibility"] = {
+                "os": ["windows"],
+                "arch": ["amd64"],
+                "min_service_version": STORAGE_MIN_SERVICE_VERSION,
+            }
+        doc["health"] = {
+            "interval_sec": DEFAULT_HEALTH_INTERVAL_SEC,
+            "timeout_sec": DEFAULT_HEALTH_TIMEOUT_SEC,
+            "ready_timeout_sec": 30,
         }
-    doc["health"] = {
-        "path": DEFAULT_HEALTH_PATH,
-        "interval_sec": DEFAULT_HEALTH_INTERVAL_SEC,
-        "timeout_sec": DEFAULT_HEALTH_TIMEOUT_SEC,
-        "ready_timeout_sec": DEFAULT_HEALTH_READY_TIMEOUT_SEC,
-    }
-    if mode == "managed":
+        cmd = command or f"storage-plugin-{norm_storage}.exe"
         rt: dict[str, Any] = {
             "env_type": env_type,
-            "command": command,
+            "command": cmd,
             "args": (
                 list(args)
                 if args is not None
-                else ["--host", "127.0.0.1", "--port", "${PORT}", "--token", "${TOKEN}"]
+                else ["--port", "${PORT}", "--bootstrap-stdin"]
             ),
+            "check_args": list(check_args) if check_args is not None else ["--check"],
             "workdir": workdir or ".",
-            "env": dict(env) if env is not None else {"PYTHONUNBUFFERED": "1"},
             "auto_start": auto_start,
         }
-        if required_files:
+        if env is not None:
+            rt["env"] = dict(env)
+        if required_files is not None:
             rt["required_files"] = list(required_files)
-        if check_args:
-            rt["check_args"] = list(check_args)
+        else:
+            req = [cmd]
+            if config_schema:
+                req.append(config_schema)
+            rt["required_files"] = req
         doc["runtime"] = rt
+        doc["transport"] = dict(STORAGE_TRANSPORT)
+    else:
+        doc["mode"] = resolved_mode
+        if compatibility is not None and compatibility:
+            doc["compatibility"] = dict(compatibility)
+        doc["health"] = {
+            "path": DEFAULT_HEALTH_PATH,
+            "interval_sec": DEFAULT_HEALTH_INTERVAL_SEC,
+            "timeout_sec": DEFAULT_HEALTH_TIMEOUT_SEC,
+            "ready_timeout_sec": DEFAULT_HEALTH_READY_TIMEOUT_SEC,
+        }
+        if resolved_mode == "managed":
+            rt = {
+                "env_type": env_type,
+                "command": command or "bin/worker.exe",
+                "args": (
+                    list(args)
+                    if args is not None
+                    else ["--host", "127.0.0.1", "--port", "${PORT}", "--token", "${TOKEN}"]
+                ),
+                "workdir": workdir or ".",
+                "env": dict(env) if env is not None else {"PYTHONUNBUFFERED": "1"},
+                "auto_start": auto_start,
+            }
+            if required_files:
+                rt["required_files"] = list(required_files)
+            if check_args:
+                rt["check_args"] = list(check_args)
+            doc["runtime"] = rt
     if models:
         doc["models"] = list(models)
     return doc
@@ -1035,6 +1974,36 @@ def inspect_expand_zip(
                 raise ManifestValidationError(f"manifest.icon 安全校验失败 ({icon_rel}): {exc}") from exc
             icon_payload = (PurePosixPath(icon_rel).name, normalized_icon)
 
+        config_schema_sha256 = ""
+        config_schema_rel = manifest.get("config_schema") or ""
+        if config_schema_rel:
+            if config_schema_rel in rel_dirs:
+                raise ManifestValidationError(
+                    f"manifest.config_schema 指向目录而非文件: {config_schema_rel}"
+                )
+            schema_info = rel_files.get(config_schema_rel)
+            if schema_info is None:
+                raise ManifestValidationError(
+                    f"manifest.config_schema 指定的配置文件不在安装包内: {config_schema_rel}"
+                )
+            runtime_for_schema = manifest.get("runtime") or {}
+            if config_schema_rel not in (runtime_for_schema.get("required_files") or []):
+                raise ManifestValidationError(
+                    f"声明 config_schema 时必须同步列入 runtime.required_files: {config_schema_rel}"
+                )
+            if schema_info.file_size > STORAGE_CONFIG_SCHEMA_MAX_BYTES:
+                raise ManifestValidationError(
+                    f"config_schema {config_schema_rel} 体积超过 {STORAGE_CONFIG_SCHEMA_MAX_BYTES} 字节上限"
+                )
+            schema_bytes = zf.read(schema_info)
+            validate_config_schema_bytes(
+                schema_bytes,
+                config_schema_rel,
+                storage_type=str(manifest.get("storage_type") or ""),
+                require_driver_type=manifest.get("type") == "Storage",
+            )
+            config_schema_sha256 = hashlib.sha256(schema_bytes).hexdigest()
+
         warnings: list[str] = []
         mode = manifest["mode"]
         compat = manifest.get("compatibility") or {}
@@ -1129,4 +2098,5 @@ def inspect_expand_zip(
             checked_os_scope=checked_os_scope,
             command_exact_match=command_exact_match,
             command_has_unix_exec_bit=command_has_unix_exec_bit,
+            config_schema_sha256=config_schema_sha256,
         )

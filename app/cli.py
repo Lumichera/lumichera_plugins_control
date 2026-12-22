@@ -210,6 +210,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         "warnings": result.warnings,
     }
 
+    if manifest["type"] == "Storage":
+        output["storage_type"] = manifest.get("storage_type", "")
+        output["storage_protocol_version"] = manifest.get("storage_protocol_version", "")
+        output["transport"] = manifest.get("transport")
+        if manifest.get("config_schema"):
+            output["config_schema"] = manifest["config_schema"]
     if args.json:
         print(_dump_json(output))
         return 0
@@ -221,6 +227,16 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"version      : {output['version']}")
     print(f"mode         : {output['mode']}")
     print(f"protocol     : {output['protocol_version']}")
+    if manifest["type"] == "Storage":
+        print(f"storage_type : {output['storage_type']}")
+        print(f"storage_proto: {output['storage_protocol_version']}")
+        transport = output.get("transport") or {}
+        print(
+            "transport    : "
+            f"{transport.get('protocol', '')}/{transport.get('version', '')}/{transport.get('security', '')}"
+        )
+        if output.get("config_schema"):
+            print(f"config_schema: {output['config_schema']}")
     print(f"root         : {output['package_root'] or '(包根平铺)'}")
     print(f"entries      : {output['entry_count']}（解压总量 {output['uncompressed_bytes']} 字节）")
     print(f"size         : {output['file_size']}")
@@ -441,7 +457,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--assets-dir", default="", help="下载后的 ZIP 附件目录（默认取 release-assets.json 所在目录）")
     p_verify.add_argument("--expected-version", default="", help="预期发布版本（无 v 前缀、无 +build 的 SemVer）")
     p_verify.add_argument("--tag", default="", help="GitHub Release Tag（如 v1.2.0 或 v1.3.0-beta.1）")
-    p_verify.add_argument("--expected-type", default="", help="预期能力类型（FaceDetect / ImageTextToVector / GeoDetect）")
+    p_verify.add_argument("--expected-type", default="", help="预期能力类型（FaceDetect / ImageTextToVector / GeoDetect / Storage）")
     p_verify.add_argument("--expected-mode", default="", help="预期运行模式（managed / external）")
     pre_group = p_verify.add_mutually_exclusive_group()
     pre_group.add_argument("--prerelease", dest="prerelease", action="store_true", default=None, help="GitHub Release 标记为 Pre-release")

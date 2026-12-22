@@ -187,7 +187,7 @@ class PanelBuilderAndContractTest(unittest.TestCase):
             v2 = {
                 "version": "1.0.1",
                 "channel": "stable",
-                "mode": "managed",
+                "mode": "external",
                 "tag": "v1.0.1",
                 "commit_sha": "a" * 40,
                 "release_id": 464333271,

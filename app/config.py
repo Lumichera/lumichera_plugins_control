@@ -17,13 +17,41 @@ PUBLISHABLE_EXPAND_TYPES = (
     "FaceDetect",
     "ImageTextToVector",
     "GeoDetect",
+    "Storage",
 )
+
+# 类型与运行模式配对（仅 Storage 支持 managed，其余公开类型仅允许 external）
+EXPAND_TYPE_MODES = {
+    "Storage": "managed",
+    "FaceDetect": "external",
+    "ImageTextToVector": "external",
+    "GeoDetect": "external",
+}
 
 EXPAND_TYPE_LABELS = {
     "FaceDetect": "人脸识别",
     "ImageTextToVector": "图文转向量",
     "GeoDetect": "地理识别",
+    "Storage": "托管存储",
 }
+
+# Storage（Managed gRPC/1/mTLS）契约常量
+STORAGE_PROTOCOL_VERSION = "1"
+STORAGE_MIN_SERVICE_VERSION = "1.5.0"
+STORAGE_TRANSPORT = {
+    "protocol": "grpc",
+    "version": "1",
+    "security": "mtls",
+}
+STORAGE_CONFIG_SCHEMA_MAX_BYTES = 32 * 1024
+STORAGE_CONFIG_SCHEMA_MAX_FIELDS = 64
+STORAGE_CONFIG_SCHEMA_MAX_GROUPS = 16
+STORAGE_CONFIG_SCHEMA_MAX_ALIASES = 8
+STORAGE_CONFIG_SCHEMA_MAX_ENUM_OPTIONS = 64
+STORAGE_CONFIG_SCHEMA_MAX_PATTERN_BYTES = 256
+STORAGE_CONFIG_SCHEMA_MAX_LABEL_BYTES = 128
+STORAGE_CONFIG_SCHEMA_MAX_DESCRIPTION_BYTES = 512
+STORAGE_CONFIG_SCHEMA_RESERVED_KEY = "statebackup_enabled"
 
 EXPAND_MODES = (
     "managed",
@@ -61,7 +89,7 @@ REGISTRY_ICON_MAX_HEIGHT = 1024
 # CI 验包清单、签名目标与输出报告契约常量
 RELEASE_ASSETS_SCHEMA_VERSION = 1
 VERIFICATION_REPORT_SCHEMA_VERSION = 1
-INSPECTION_RULE_VERSION = "v2"
+INSPECTION_RULE_VERSION = "v3"
 CATALOG_TARGET_FORMAT = "lumichera-registry-catalog/1"
 REVOCATIONS_TARGET_FORMAT = "lumichera-registry-revocations/1"
 SIGNED_TARGET_SCHEMA_VERSION = 1

@@ -10,11 +10,17 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from app.config import EXPAND_PACKAGE_MAX_BYTES, PUBLISHABLE_EXPAND_TYPES
+from app.config import (
+    EXPAND_PACKAGE_MAX_BYTES,
+    PUBLISHABLE_EXPAND_TYPES,
+    STORAGE_MIN_SERVICE_VERSION,
+)
 from app.manifest import ManifestValidationError, is_valid_sha256_hex, validate_manifest
 from app.semver import (
+    compare_semver,
     normalize_platform_token,
     parse_release_version,
+    parse_semver,
     range_is_subset,
     ranges_overlap,
     validate_version_range,
@@ -284,6 +290,29 @@ def validate_artifact_consistency(
             f"制品宿主版本区间 [{clean_art_min or '-∞'}, {clean_art_max or '+∞'}] "
             f"超出包内 compatibility 允许区间 [{compat_min or '-∞'}, {compat_max or '+∞'}]"
         )
+
+    if effective_type == "Storage":
+        if not clean_art_min:
+            raise ArtifactValidationError(
+                f"Storage 制品必须声明 min_service_version 且不低于 {STORAGE_MIN_SERVICE_VERSION}"
+            )
+        try:
+            art_min_sv = parse_release_version(clean_art_min)
+            if clean_art_max:
+                parse_release_version(clean_art_max)
+            compat_min_sv = parse_semver(compat_min)
+            floor_sv = parse_semver(STORAGE_MIN_SERVICE_VERSION)
+        except ValueError as exc:
+            raise ArtifactValidationError(f"Storage 宿主版本边界无效: {exc}") from exc
+        if compare_semver(art_min_sv, floor_sv) < 0:
+            raise ArtifactValidationError(
+                f"Storage 制品 min_service_version ({clean_art_min}) 不得低于 {STORAGE_MIN_SERVICE_VERSION}"
+            )
+        if compare_semver(art_min_sv, compat_min_sv) != 0:
+            raise ArtifactValidationError(
+                f"Storage 制品 min_service_version ({clean_art_min}) 必须与包内 "
+                f"compatibility.min_service_version ({compat_min}) 按 SemVer 语义一致"
+            )
 
     return {
         "os": norm_os,

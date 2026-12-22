@@ -126,6 +126,8 @@ def _exclusive_lock_file(path: Path):
 
 
 def _make_catalog(revision: int, version: str = "1.0.0", release_id: int = 464333270) -> bytes:
+    # 仅 example-plugin@1.0.0 的精确指纹是历史 managed 豁免；其余版本必须使用 external。
+    legacy = version == "1.0.0" and release_id == 464333270
     doc = {
         "format": "lumichera-registry-catalog/1",
         "schema_version": 1,
@@ -141,7 +143,7 @@ def _make_catalog(revision: int, version: str = "1.0.0", release_id: int = 46433
                     {
                         "version": version,
                         "channel": "stable",
-                        "mode": "managed",
+                        "mode": "managed" if legacy else "external",
                         "tag": f"v{version}",
                         "commit_sha": "d1492f6a904c73ea43d61b25b9bef8866b3ba053",
                         "release_id": release_id,
