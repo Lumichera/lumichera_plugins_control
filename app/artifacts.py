@@ -12,6 +12,8 @@ from urllib.parse import quote, urlparse
 
 from app.config import (
     EXPAND_PACKAGE_MAX_BYTES,
+    GRPC_MANAGED_EXPAND_TYPES,
+    MEDIA_MIN_SERVICE_VERSION,
     PUBLISHABLE_EXPAND_TYPES,
     STORAGE_MIN_SERVICE_VERSION,
 )
@@ -291,26 +293,29 @@ def validate_artifact_consistency(
             f"超出包内 compatibility 允许区间 [{compat_min or '-∞'}, {compat_max or '+∞'}]"
         )
 
-    if effective_type == "Storage":
+    if effective_type in GRPC_MANAGED_EXPAND_TYPES:
+        floor_text = (
+            STORAGE_MIN_SERVICE_VERSION if effective_type == "Storage" else MEDIA_MIN_SERVICE_VERSION
+        )
         if not clean_art_min:
             raise ArtifactValidationError(
-                f"Storage 制品必须声明 min_service_version 且不低于 {STORAGE_MIN_SERVICE_VERSION}"
+                f"{effective_type} 制品必须声明 min_service_version 且不低于 {floor_text}"
             )
         try:
             art_min_sv = parse_release_version(clean_art_min)
             if clean_art_max:
                 parse_release_version(clean_art_max)
             compat_min_sv = parse_semver(compat_min)
-            floor_sv = parse_semver(STORAGE_MIN_SERVICE_VERSION)
+            floor_sv = parse_semver(floor_text)
         except ValueError as exc:
-            raise ArtifactValidationError(f"Storage 宿主版本边界无效: {exc}") from exc
+            raise ArtifactValidationError(f"{effective_type} 宿主版本边界无效: {exc}") from exc
         if compare_semver(art_min_sv, floor_sv) < 0:
             raise ArtifactValidationError(
-                f"Storage 制品 min_service_version ({clean_art_min}) 不得低于 {STORAGE_MIN_SERVICE_VERSION}"
+                f"{effective_type} 制品 min_service_version ({clean_art_min}) 不得低于 {floor_text}"
             )
         if compare_semver(art_min_sv, compat_min_sv) != 0:
             raise ArtifactValidationError(
-                f"Storage 制品 min_service_version ({clean_art_min}) 必须与包内 "
+                f"{effective_type} 制品 min_service_version ({clean_art_min}) 必须与包内 "
                 f"compatibility.min_service_version ({compat_min}) 按 SemVer 语义一致"
             )
 

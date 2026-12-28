@@ -995,5 +995,306 @@ console.log(JSON.stringify({{
                         )
 
 
+def _valid_media_manifest() -> dict:
+    return {
+        "schema_version": 1,
+        "id": "acme_media",
+        "kind": "expand",
+        "type": "MediaProcessing",
+        "name": "Acme Media Plugin",
+        "version": "1.0.0",
+        "author": "Lumichera",
+        "homepage": "",
+        "description": "Managed media processing plugin",
+        "protocol_version": "1",
+        "media_protocol_version": "1",
+        "mode": "managed",
+        "compatibility": {"os": ["windows"], "arch": ["amd64"], "min_service_version": "1.5.0"},
+        "health": {"interval_sec": 15, "timeout_sec": 5, "ready_timeout_sec": 30},
+        "runtime": {
+            "env_type": "binary",
+            "command": "media-plugin.exe",
+            "args": ["--port", "${PORT}", "--bootstrap-stdin"],
+            "check_args": ["--check"],
+            "required_files": ["media-plugin.exe"],
+            "auto_start": True,
+        },
+        "transport": {"protocol": "grpc", "version": "1", "security": "mtls"},
+    }
+
+
+def _media_catalog() -> dict:
+    catalog = _storage_catalog()
+    plugin = catalog["plugins"][0]
+    plugin.update({"plugin_id": "acme_media", "repo": "Lumichera/acme-media", "type": "MediaProcessing"})
+    plugin["name"] = "Acme Media Plugin"
+    version = plugin["versions"][0]
+    version.pop("storage_type")
+    version.pop("storage_protocol_version")
+    version["media_protocol_version"] = "1"
+    art = version["artifacts"][0]
+    art["file"] = "acme_media-1.0.0-windows-amd64.zip"
+    art["download_url"] = (
+        "https://github.com/Lumichera/acme-media/releases/download/v1.0.0/acme_media-1.0.0-windows-amd64.zip"
+    )
+    return catalog
+
+
+class MediaProcessingTest(unittest.TestCase):
+    def test_default_template_and_valid_manifest(self):
+        manifest = validate_manifest(
+            default_manifest(expand_id="acme_media", expand_type="MediaProcessing", name="Acme Media")
+        )
+        self.assertEqual(manifest["mode"], "managed")
+        self.assertEqual(manifest["media_protocol_version"], "1")
+        self.assertEqual(manifest["compatibility"]["min_service_version"], "1.5.0")
+        self.assertEqual(manifest["transport"], {"protocol": "grpc", "version": "1", "security": "mtls"})
+        self.assertNotIn("path", manifest["health"])
+        self.assertNotIn("storage_type", manifest)
+        self.assertNotIn("config_schema", manifest)
+
+        validated = validate_manifest(_valid_media_manifest())
+        self.assertEqual(validated["media_protocol_version"], "1")
+
+    def test_manifest_rejections(self):
+        mutations = {
+            "missing media_protocol_version": lambda m: m.pop("media_protocol_version"),
+            "unsupported media_protocol_version": lambda m: m.__setitem__("media_protocol_version", "2"),
+            "external mode": lambda m: m.__setitem__("mode", "external"),
+            "missing transport": lambda m: m.pop("transport"),
+            "wrong transport": lambda m: m["transport"].__setitem__("security", "none"),
+            "health path": lambda m: m["health"].__setitem__("path", "/model/status"),
+            "min service too low": lambda m: m["compatibility"].__setitem__("min_service_version", "1.4.9"),
+            "no min service": lambda m: m["compatibility"].pop("min_service_version"),
+            "no bootstrap flag": lambda m: m["runtime"].__setitem__("args", ["--port", "${PORT}"]),
+            "legacy token arg": lambda m: m["runtime"]["args"].append("--token"),
+            "storage_type": lambda m: m.__setitem__("storage_type", "acme"),
+            "config_schema": lambda m: m.__setitem__("config_schema", "config.schema.json"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                manifest = _valid_media_manifest()
+                mutate(manifest)
+                with self.assertRaises(ManifestValidationError):
+                    validate_manifest(manifest)
+
+        face = _valid_media_manifest()
+        face.update({"type": "FaceDetect", "mode": "external"})
+        for key in ("transport", "runtime", "compatibility"):
+            face.pop(key)
+        face["health"] = {"path": "/model/status"}
+        with self.assertRaises(ManifestValidationError):
+            validate_manifest(face)
+
+    def test_artifact_min_version_floor(self):
+        manifest = validate_manifest(_valid_media_manifest())
+        common = dict(
+            expand_id="acme_media",
+            expand_type="MediaProcessing",
+            version="1.0.0",
+            mode="managed",
+            art_os="windows",
+            art_arch="amd64",
+            download_url="https://github.com/Lumichera/acme-media/releases/download/v1.0.0/acme_media-1.0.0-windows-amd64.zip",
+            sha256="a" * 64,
+            file_size=100,
+            manifest=manifest,
+        )
+        validate_artifact_consistency(**common, art_min_service="1.5.0", art_max_service="")
+        for bad_min in ("", "1.4.9", "1.5.1"):
+            with self.subTest(min=bad_min):
+                with self.assertRaises(ArtifactValidationError):
+                    validate_artifact_consistency(**common, art_min_service=bad_min, art_max_service="")
+
+    def test_inspect_and_verify_release_carry_media_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            file_name = "acme_media-1.0.0-windows-amd64.zip"
+            _write_zip(base / file_name, _valid_media_manifest())
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["inspect", "--os", "windows", "--json", str(base / file_name)])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["type"], "MediaProcessing")
+            self.assertEqual(payload["media_protocol_version"], "1")
+            self.assertEqual(payload["transport"]["protocol"], "grpc")
+            self.assertNotIn("storage_type", payload)
+
+            assets_path = base / "release-assets.json"
+            assets_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "artifacts": [
+                            {
+                                "file": file_name,
+                                "os": "windows",
+                                "arch": "amd64",
+                                "min_service_version": "1.5.0",
+                                "max_service_version": "",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            full_path, public_path = base / "full.json", base / "public.json"
+            with redirect_stdout(io.StringIO()):
+                code = main(
+                    [
+                        "verify-release",
+                        "--plugin-id", "acme_media",
+                        "--release-assets", str(assets_path),
+                        "--tag", "v1.0.0",
+                        "--expected-version", "1.0.0",
+                        "--expected-type", "MediaProcessing",
+                        "--expected-mode", "managed",
+                        "--no-prerelease",
+                        "--repo", "Lumichera/acme-media",
+                        "--output", str(full_path),
+                        "--public-output", str(public_path),
+                        "--quiet",
+                    ]
+                )
+            self.assertEqual(code, 0, full_path.read_text(encoding="utf-8"))
+            report = json.loads(full_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["media_protocol_version"], "1")
+            public = json.loads(public_path.read_text(encoding="utf-8"))
+            self.assertEqual(public["media_protocol_version"], "1")
+            self.assertEqual(public["transport"]["security"], "mtls")
+            sanitized = validate_public_verification_summary(public)
+            self.assertEqual(sanitized["media_protocol_version"], "1")
+
+            with redirect_stdout(io.StringIO()):
+                code = main(
+                    [
+                        "verify-release",
+                        "--plugin-id", "acme_media",
+                        "--release-assets", str(assets_path),
+                        "--tag", "v1.0.0",
+                        "--expected-version", "1.0.0",
+                        "--expected-type", "MediaProcessing",
+                        "--expected-mode", "external",
+                        "--no-prerelease",
+                        "--quiet",
+                    ]
+                )
+            self.assertNotEqual(code, 0)
+
+    def test_catalog_build_and_rejections(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            rev = base / "rev.json"
+            rev.write_text(json.dumps(_revocations()), encoding="utf-8")
+            cat = base / "cat.json"
+            cat.write_text(json.dumps(_media_catalog()), encoding="utf-8")
+            build_panel(catalog_path=cat, revocations_path=rev, output_dir=base / "dist")
+            self.assertEqual(verify_panel_output(base / "dist")["plugin_count"], 1)
+
+            mutations = {
+                "external": lambda v: v.__setitem__("mode", "external"),
+                "missing media_protocol_version": lambda v: v.pop("media_protocol_version"),
+                "bad media_protocol_version": lambda v: v.__setitem__("media_protocol_version", "2"),
+                "missing transport": lambda v: v.pop("transport"),
+                "storage field": lambda v: v.__setitem__("storage_type", "acme"),
+                "min null": lambda v: v["artifacts"][0].__setitem__("min_service_version", None),
+                "min too low": lambda v: v["artifacts"][0].__setitem__("min_service_version", "1.4.9"),
+            }
+            for label, mutate in mutations.items():
+                with self.subTest(label=label):
+                    catalog = _media_catalog()
+                    mutate(catalog["plugins"][0]["versions"][0])
+                    cat.write_text(json.dumps(catalog), encoding="utf-8")
+                    with self.assertRaises(PanelBuildError):
+                        build_panel(catalog_path=cat, revocations_path=rev, output_dir=base / "out")
+
+            storage = _storage_catalog()
+            storage["plugins"][0]["versions"][0]["media_protocol_version"] = "1"
+            cat.write_text(json.dumps(storage), encoding="utf-8")
+            with self.assertRaises(PanelBuildError):
+                build_panel(catalog_path=cat, revocations_path=rev, output_dir=base / "out")
+
+    def test_browser_panel_media_validation_parity(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        panel_path = Path(__file__).resolve().parent.parent / "app" / "panel_assets" / "panel.js"
+        marker = 'document.addEventListener("DOMContentLoaded", bootstrap);'
+        source = panel_path.read_text(encoding="utf-8")
+        self.assertIn(marker, source)
+
+        def variant(mutate):
+            plugin = _media_catalog()["plugins"][0]
+            mutate(plugin["versions"][0])
+            return plugin
+
+        payload = {
+            "ok": variant(lambda v: None),
+            "badMode": variant(lambda v: v.__setitem__("mode", "external")),
+            "badProtocol": variant(lambda v: v.__setitem__("media_protocol_version", "2")),
+            "badBound": variant(lambda v: v["artifacts"][0].__setitem__("min_service_version", None)),
+            "storageField": variant(lambda v: v.__setitem__("storage_type", "acme")),
+        }
+        script = f"""
+const vm = require("vm");
+const fs = require("fs");
+globalThis.document = {{
+  addEventListener() {{}},
+  documentElement: {{ lang: "", getAttribute() {{ return null; }}, setAttribute() {{}} }},
+  body: {{ classList: {{ toggle() {{}} }} }},
+  getElementById() {{ return null; }},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+}};
+globalThis.window = {{
+  localStorage: {{ getItem() {{ return null; }}, setItem() {{}} }},
+  matchMedia() {{ return {{ matches: false }}; }},
+  addEventListener() {{}},
+  requestAnimationFrame() {{}},
+  scrollY: 0,
+  location: {{ hash: "#/" }},
+  crypto: null,
+}};
+const src = fs.readFileSync({json.dumps(str(panel_path))}, "utf8").replace(
+  {json.dumps(marker)},
+  "globalThis.__panelExports = {{ normalizePlugin }};"
+);
+vm.runInThisContext(src);
+const api = globalThis.__panelExports;
+const input = JSON.parse(fs.readFileSync(require("path").join(__dirname, "payload.json"), "utf8"));
+const out = {{}};
+for (const [key, plugin] of Object.entries(input)) {{
+  try {{
+    const p = api.normalizePlugin(plugin);
+    out[key] = {{ ok: true, mpv: p.versions[0].media_protocol_version }};
+  }} catch (e) {{
+    out[key] = {{ ok: false, code: e && e.code ? e.code : String(e) }};
+  }}
+}}
+console.log(JSON.stringify(out));
+"""
+        with tempfile.TemporaryDirectory() as temp_root:
+            temp_path = Path(temp_root)
+            (temp_path / "panel_check.js").write_text(script, encoding="utf-8")
+            (temp_path / "payload.json").write_text(json.dumps(payload), encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(temp_path / "panel_check.js")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(result["ok"], {"ok": True, "mpv": "1"})
+        self.assertEqual(result["badMode"]["code"], "INVALID_TYPE_MODE_PAIRING")
+        self.assertEqual(result["badProtocol"]["code"], "INVALID_MEDIA_METADATA")
+        self.assertEqual(result["badBound"]["code"], "INVALID_MEDIA_ARTIFACT_BOUND")
+        self.assertEqual(result["storageField"]["code"], "INVALID_MEDIA_METADATA")
+
+
 if __name__ == "__main__":
     unittest.main()

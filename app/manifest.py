@@ -3,8 +3,9 @@
 与主程序文档 expand-manifest-spec.md 及源码 core/app/{manifest,compat,preflight}.go 对齐：
 - manifest.id == 商店 Id == app.toml 实例 id == 图标文件名
 - schema_version 固定 1，kind 固定 expand
-- type 须属于可发布能力类型（Storage / FaceDetect / ImageTextToVector / GeoDetect；禁止新发布 Backup）
-- 类型与运行模式配对：Storage 仅允许 managed，其余公开类型仅允许 external
+- type 须属于可发布能力类型（Storage / MediaProcessing / FaceDetect / ImageTextToVector / GeoDetect；禁止新发布 Backup）
+- 类型与运行模式配对：Storage / MediaProcessing 仅允许 managed（gRPC/1/mTLS），其余公开类型仅允许 external
+- MediaProcessing 必填 media_protocol_version 与 transport，且不得声明 storage_* / config_schema
 - name 非空且 UTF-8 编码 ≤32 字节；version 必填非空
 - mode 为 managed 或 external：
   - managed 强制 runtime.env_type ∈ {binary, venv, system} 与 runtime.command 非空；
@@ -40,7 +41,10 @@ from app.config import (
     EXPAND_SCHEMA_VERSION,
     EXPAND_SUPPORTED_PROTOCOL_VERSION,
     EXPAND_TYPE_MODES,
+    GRPC_MANAGED_EXPAND_TYPES,
     ICON_MAX_BYTES,
+    MEDIA_MIN_SERVICE_VERSION,
+    MEDIA_PROTOCOL_VERSION,
     PUBLISHABLE_EXPAND_TYPES,
     STORAGE_CONFIG_SCHEMA_MAX_ALIASES,
     STORAGE_CONFIG_SCHEMA_MAX_BYTES,
@@ -93,6 +97,7 @@ _KNOWN_TOP_KEYS = frozenset(
         "models",
         "storage_type",
         "storage_protocol_version",
+        "media_protocol_version",
         "transport",
         "config_schema",
     }
@@ -234,6 +239,16 @@ def normalize_storage_protocol_version(raw: Any) -> str:
             f"不支持的 storage_protocol_version {raw!r}，当前仅支持 {STORAGE_PROTOCOL_VERSION!r}"
         )
     return STORAGE_PROTOCOL_VERSION
+
+
+def normalize_media_protocol_version(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ManifestValidationError("media_protocol_version 必须是字符串")
+    if raw.strip() != MEDIA_PROTOCOL_VERSION:
+        raise ManifestValidationError(
+            f"不支持的 media_protocol_version {raw!r}，当前仅支持 {MEDIA_PROTOCOL_VERSION!r}"
+        )
+    return MEDIA_PROTOCOL_VERSION
 
 
 def normalize_transport(raw: Any) -> dict[str, str]:
@@ -948,7 +963,10 @@ def _validate_health_int(
     return int(value)
 
 
-def _validate_health(raw: Any, *, is_storage: bool = False) -> dict[str, Any]:
+def _validate_health(
+    raw: Any, *, is_storage: bool = False, type_label: str = "Storage"
+) -> dict[str, Any]:
+    """``is_storage`` 表示原生 gRPC 托管类型（Storage / MediaProcessing），不使用 HTTP 健康路径。"""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -962,7 +980,7 @@ def _validate_health(raw: Any, *, is_storage: bool = False) -> dict[str, Any]:
         elif isinstance(raw_path, str):
             if raw_path.strip():
                 raise ManifestValidationError(
-                    "Storage 的 health.path 必须省略或为空字符串（gRPC 探活不使用 HTTP 路径）"
+                    f"{type_label} 的 health.path 必须省略或为空字符串（gRPC 探活不使用 HTTP 路径）"
                 )
             path = ""
         else:
@@ -1097,7 +1115,11 @@ def _validate_storage_runtime_args(
         raise ManifestValidationError(f"{field_name} 禁止包含 ${{PORT}}")
 
 
-def _validate_runtime(raw: Any, mode: str, *, is_storage: bool = False) -> dict[str, Any] | None:
+def _validate_runtime(
+    raw: Any, mode: str, *, is_storage: bool = False, grpc_managed: bool = False
+) -> dict[str, Any] | None:
+    """``grpc_managed`` 为 Storage / MediaProcessing 共用的 gRPC 启动参数规则；auto_start 约束仅适用于 Storage。"""
+    grpc_managed = grpc_managed or is_storage
     if raw is None:
         if mode == "external":
             return None
@@ -1159,7 +1181,7 @@ def _validate_runtime(raw: Any, mode: str, *, is_storage: bool = False) -> dict[
                 raise ManifestValidationError(
                     "managed 扩展禁止在 runtime.args 中传入 --service-url（托管模式禁止反向注册，以免与 Supervisor 冲突）"
                 )
-    if is_storage:
+    if grpc_managed:
         _validate_storage_runtime_args(args, field_name="runtime.args", require_bootstrap=True)
 
     raw_workdir = raw.get("workdir", "")
@@ -1203,7 +1225,7 @@ def _validate_runtime(raw: Any, mode: str, *, is_storage: bool = False) -> dict[
         )
 
     check_args = _validate_string_list(raw.get("check_args"), "runtime.check_args")
-    if is_storage:
+    if grpc_managed:
         _validate_storage_runtime_args(
             check_args, field_name="runtime.check_args", require_bootstrap=False
         )
@@ -1434,13 +1456,15 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
         )
 
     is_storage = expand_type == "Storage"
-    if is_storage and mode != "managed":
+    is_media = expand_type == "MediaProcessing"
+    is_grpc_managed = expand_type in GRPC_MANAGED_EXPAND_TYPES
+    if is_grpc_managed and mode != "managed":
         raise ManifestValidationError(
-            f"Storage 类型仅支持 managed 模式（收到 {mode!r}）"
+            f"{expand_type} 类型仅支持 managed 模式（收到 {mode!r}）"
         )
-    if not is_storage and mode == "managed":
+    if not is_grpc_managed and mode == "managed":
         raise ManifestValidationError(
-            f"ErrManagedNonStorage: 非 Storage 类型 {expand_type} 不得声明 managed（请使用 external）"
+            f"ErrManagedNonStorage: 非 Storage / MediaProcessing 类型 {expand_type} 不得声明 managed（请使用 external）"
         )
 
     if "storage_drivers" in raw:
@@ -1448,9 +1472,20 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
 
     storage_type = ""
     storage_protocol_version = ""
+    media_protocol_version = ""
     transport: dict[str, str] | None = None
     config_schema = ""
-    if is_storage:
+    if is_media:
+        for key in ("storage_type", "storage_protocol_version"):
+            if key in raw:
+                raise ManifestValidationError(f"MediaProcessing 插件不得声明 {key}")
+        media_protocol_version = normalize_media_protocol_version(raw.get("media_protocol_version"))
+        transport = normalize_transport(raw.get("transport"))
+        if "config_schema" in raw:
+            raise ManifestValidationError(
+                "MediaProcessing 暂不支持 config_schema（配置契约尚未定义）"
+            )
+    elif is_storage:
         storage_type = normalize_storage_type(raw.get("storage_type"))
         storage_protocol_version = normalize_storage_protocol_version(
             raw.get("storage_protocol_version")
@@ -1471,28 +1506,35 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
                 raise ManifestValidationError(f"非 Storage 插件不得声明 {key}")
         if "config_schema" in raw:
             raise ManifestValidationError("external 插件不得声明 config_schema")
+    if not is_media and "media_protocol_version" in raw:
+        raise ManifestValidationError("非 MediaProcessing 插件不得声明 media_protocol_version")
 
     compatibility = _validate_compatibility(raw.get("compatibility"))
-    if is_storage:
+    if is_grpc_managed:
+        floor_text = STORAGE_MIN_SERVICE_VERSION if is_storage else MEDIA_MIN_SERVICE_VERSION
         compat_min = compatibility.get("min_service_version") or ""
         if not compat_min:
             raise ManifestValidationError(
-                f"Storage 必须声明 compatibility.min_service_version 且不低于 {STORAGE_MIN_SERVICE_VERSION}"
+                f"{expand_type} 必须声明 compatibility.min_service_version 且不低于 {floor_text}"
             )
         try:
             min_sv = parse_semver(compat_min)
-            floor_sv = parse_semver(STORAGE_MIN_SERVICE_VERSION)
+            floor_sv = parse_semver(floor_text)
         except ValueError as exc:
             raise ManifestValidationError(
-                f"Storage compatibility.min_service_version 无效: {exc}"
+                f"{expand_type} compatibility.min_service_version 无效: {exc}"
             ) from exc
         if compare_semver(min_sv, floor_sv) < 0:
             raise ManifestValidationError(
-                f"Storage 的 compatibility.min_service_version ({compat_min}) 不得低于 {STORAGE_MIN_SERVICE_VERSION}"
+                f"{expand_type} 的 compatibility.min_service_version ({compat_min}) 不得低于 {floor_text}"
             )
 
-    health = _validate_health(raw.get("health"), is_storage=is_storage)
-    runtime = _validate_runtime(raw.get("runtime"), mode, is_storage=is_storage)
+    health = _validate_health(
+        raw.get("health"), is_storage=is_grpc_managed, type_label=expand_type
+    )
+    runtime = _validate_runtime(
+        raw.get("runtime"), mode, is_storage=is_storage, grpc_managed=is_grpc_managed
+    )
     models = _validate_models(raw.get("models"), mode)
 
     out: dict[str, Any] = {
@@ -1515,6 +1557,9 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
         out["transport"] = transport
         if config_schema:
             out["config_schema"] = config_schema
+    elif is_media:
+        out["media_protocol_version"] = media_protocol_version
+        out["transport"] = transport
     if compatibility:
         out["compatibility"] = compatibility
     out["health"] = health
@@ -1570,7 +1615,8 @@ def default_manifest(
 ) -> dict[str, Any]:
     """生成符合新版 schema_version 1 的类型感知 manifest 模板字典。"""
     is_storage = expand_type == "Storage"
-    resolved_mode = mode or ("managed" if is_storage else "external")
+    is_media = expand_type == "MediaProcessing"
+    resolved_mode = mode or ("managed" if is_storage or is_media else "external")
     doc: dict[str, Any] = {
         "schema_version": EXPAND_SCHEMA_VERSION,
         "id": expand_id,
@@ -1628,6 +1674,39 @@ def default_manifest(
                 req.append(config_schema)
             rt["required_files"] = req
         doc["runtime"] = rt
+        doc["transport"] = dict(STORAGE_TRANSPORT)
+    elif is_media:
+        doc["media_protocol_version"] = MEDIA_PROTOCOL_VERSION
+        doc["mode"] = resolved_mode
+        doc["compatibility"] = (
+            dict(compatibility)
+            if compatibility
+            else {
+                "os": ["windows"],
+                "arch": ["amd64"],
+                "min_service_version": MEDIA_MIN_SERVICE_VERSION,
+            }
+        )
+        doc["health"] = {
+            "interval_sec": DEFAULT_HEALTH_INTERVAL_SEC,
+            "timeout_sec": DEFAULT_HEALTH_TIMEOUT_SEC,
+            "ready_timeout_sec": 30,
+        }
+        cmd = command or "media-plugin.exe"
+        doc["runtime"] = {
+            "env_type": env_type,
+            "command": cmd,
+            "args": (
+                list(args)
+                if args is not None
+                else ["--port", "${PORT}", "--bootstrap-stdin"]
+            ),
+            "check_args": list(check_args) if check_args is not None else ["--check"],
+            "workdir": workdir or ".",
+            "auto_start": auto_start,
+            **({"env": dict(env)} if env is not None else {}),
+            "required_files": list(required_files) if required_files is not None else [cmd],
+        }
         doc["transport"] = dict(STORAGE_TRANSPORT)
     else:
         doc["mode"] = resolved_mode

@@ -18,11 +18,16 @@ PUBLISHABLE_EXPAND_TYPES = (
     "ImageTextToVector",
     "GeoDetect",
     "Storage",
+    "MediaProcessing",
 )
 
-# 类型与运行模式配对（仅 Storage 支持 managed，其余公开类型仅允许 external）
+# 原生 gRPC/1/mTLS 托管类型：必须 managed，并声明 transport，不使用 REST 健康路径
+GRPC_MANAGED_EXPAND_TYPES = ("Storage", "MediaProcessing")
+
+# 类型与运行模式配对（Storage / MediaProcessing 仅支持 managed，其余公开类型仅允许 external）
 EXPAND_TYPE_MODES = {
     "Storage": "managed",
+    "MediaProcessing": "managed",
     "FaceDetect": "external",
     "ImageTextToVector": "external",
     "GeoDetect": "external",
@@ -33,7 +38,12 @@ EXPAND_TYPE_LABELS = {
     "ImageTextToVector": "图文转向量",
     "GeoDetect": "地理识别",
     "Storage": "托管存储",
+    "MediaProcessing": "媒体处理",
 }
+
+# MediaProcessing（Managed gRPC/1/mTLS）契约常量，对齐宿主 SupportedMediaProtocolVersion
+MEDIA_PROTOCOL_VERSION = "1"
+MEDIA_MIN_SERVICE_VERSION = "1.5.0"
 
 # Storage（Managed gRPC/1/mTLS）契约常量
 STORAGE_PROTOCOL_VERSION = "1"

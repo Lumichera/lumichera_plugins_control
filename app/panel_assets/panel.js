@@ -18,10 +18,11 @@
   const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
   const MAX_PACKAGE_BYTES = 512 * 1024 * 1024;
 
-  const VALID_TYPES = new Set(["FaceDetect", "ImageTextToVector", "GeoDetect", "Storage"]);
+  const VALID_TYPES = new Set(["FaceDetect", "ImageTextToVector", "GeoDetect", "Storage", "MediaProcessing"]);
   const VALID_MODES = new Set(["managed", "external"]);
   const TYPE_MODE = {
     Storage: "managed",
+    MediaProcessing: "managed",
     FaceDetect: "external",
     ImageTextToVector: "external",
     GeoDetect: "external",
@@ -29,6 +30,8 @@
   const STORAGE_TYPE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
   const STORAGE_PROTOCOL_VERSION = "1";
   const STORAGE_MIN_SERVICE_VERSION = "1.5.0";
+  const MEDIA_PROTOCOL_VERSION = "1";
+  const MEDIA_MIN_SERVICE_VERSION = "1.5.0";
   const STORAGE_TRANSPORT = { protocol: "grpc", version: "1", security: "mtls" };
   const STORAGE_TRANSPORT_KEYS = ["protocol", "version", "security"];
   const LEGACY_CATALOG_EXEMPTIONS = [
@@ -95,6 +98,7 @@
         ImageTextToVector: "图文转向量 (ImageTextToVector)",
         GeoDetect: "地理识别 (GeoDetect)",
         Storage: "托管存储 (Storage)",
+        MediaProcessing: "媒体处理 (MediaProcessing)",
         unknown: "未知类型",
       },
       modes: {
@@ -129,6 +133,7 @@
         typeOptionImageTextToVector: "ImageTextToVector · 图文向量",
         typeOptionGeoDetect: "GeoDetect · 地理识别",
         typeOptionStorage: "Storage · 托管存储",
+        typeOptionMediaProcessing: "MediaProcessing · 媒体处理",
         allModes: "全部运行模式",
         modeOptionManaged: "managed · 托管进程",
         modeOptionExternal: "external · 外部服务",
@@ -193,6 +198,7 @@
         protocolVersion: "协议版本",
         storageType: "存储驱动类型",
         storageProtocolVersion: "存储协议版本",
+        mediaProtocolVersion: "媒体协议版本",
         transport: "托管传输",
         viewRelease: "查看 GitHub Release",
         viewPr: "查看审批 PR",
@@ -286,6 +292,8 @@
           INVALID_VERSION_RECORD: "插件 {pluginId} 的版本记录含有无效的 version、channel 或 mode",
           INVALID_TYPE_MODE_PAIRING: "插件 {pluginId} 版本 {version} 的类型 {type} 不得使用 {mode} 模式",
           INVALID_STORAGE_METADATA: "插件 {pluginId} 版本 {version} 的 Storage 元数据无效",
+          INVALID_MEDIA_METADATA: "插件 {pluginId} 版本 {version} 的 MediaProcessing 元数据无效",
+          INVALID_MEDIA_ARTIFACT_BOUND: "插件 {pluginId} 版本 {version} 的 MediaProcessing 制品 {file} 缺少不低于 1.5.0 的 min_service_version",
           INVALID_STORAGE_ARTIFACT_BOUND: "插件 {pluginId} 版本 {version} 的 Storage 制品 {file} 缺少不低于 1.5.0 的 min_service_version",
           DUPLICATE_VERSION: "插件 {pluginId} 包含重复版本 {version}",
           INVALID_VERSION_RELEASE: "插件 {pluginId} 版本 {version} 的发布身份或制品无效",
@@ -384,6 +392,7 @@
         ImageTextToVector: "Image/Text Embedding (ImageTextToVector)",
         GeoDetect: "Geo Detection (GeoDetect)",
         Storage: "Managed Storage (Storage)",
+        MediaProcessing: "Media Processing (MediaProcessing)",
         unknown: "Unknown Type",
       },
       modes: {
@@ -418,6 +427,7 @@
         typeOptionImageTextToVector: "ImageTextToVector · Image/Text Vector",
         typeOptionGeoDetect: "GeoDetect · Geo Detection",
         typeOptionStorage: "Storage · Managed Storage",
+        typeOptionMediaProcessing: "MediaProcessing · Media Processing",
         allModes: "All Modes",
         modeOptionManaged: "managed · Managed Process",
         modeOptionExternal: "external · External Service",
@@ -482,6 +492,7 @@
         protocolVersion: "Protocol Version",
         storageType: "Storage Driver Type",
         storageProtocolVersion: "Storage Protocol Version",
+        mediaProtocolVersion: "Media Protocol Version",
         transport: "Managed Transport",
         viewRelease: "GitHub Release",
         viewPr: "Approval PR",
@@ -575,6 +586,8 @@
           INVALID_VERSION_RECORD: "Version record in plugin {pluginId} has invalid version, channel, or mode",
           INVALID_TYPE_MODE_PAIRING: "Plugin {pluginId} version {version} of type {type} cannot use mode {mode}",
           INVALID_STORAGE_METADATA: "Plugin {pluginId} version {version} has invalid Storage metadata",
+          INVALID_MEDIA_METADATA: "Plugin {pluginId} version {version} has invalid MediaProcessing metadata",
+          INVALID_MEDIA_ARTIFACT_BOUND: "Plugin {pluginId} version {version} MediaProcessing artifact {file} is missing a min_service_version >= 1.5.0",
           INVALID_STORAGE_ARTIFACT_BOUND: "Plugin {pluginId} version {version} Storage artifact {file} is missing a min_service_version >= 1.5.0",
           DUPLICATE_VERSION: "Plugin {pluginId} contains duplicate version {version}",
           INVALID_VERSION_RELEASE: "Plugin {pluginId} version {version} has invalid release identity or artifacts",
@@ -1358,7 +1371,7 @@
   }
 
   function isLegacyCatalogExempt(pluginId, repo, type, version, mode, commitSha, releaseId, artifacts) {
-    if (type === "Storage") return false;
+    if (type === "Storage" || type === "MediaProcessing") return false;
     const actual = artifacts
       .map((art) => [art.asset_id, art.size, art.sha256])
       .sort((a, b) => (String(a).localeCompare(String(b))));
@@ -1404,8 +1417,30 @@
       }
       seenVersions.add(v.version);
       const isStorage = type === "Storage";
+      const isMedia = type === "MediaProcessing";
       let storageMeta = { storage_type: "", storage_protocol_version: "", transport: null };
-      if (isStorage) {
+      if ("media_protocol_version" in v && !isMedia) {
+        throw new LocalizedError("INVALID_MEDIA_METADATA", { pluginId, version: v.version });
+      }
+      if (isMedia) {
+        if (v.mode !== "managed") {
+          throw new LocalizedError("INVALID_TYPE_MODE_PAIRING", {
+            pluginId, version: v.version, type, mode: v.mode,
+          });
+        }
+        const mediaProtocol = typeof v.media_protocol_version === "string"
+          ? v.media_protocol_version.trim()
+          : "";
+        const transport = normalizeTransportJs(v.transport);
+        if (mediaProtocol !== MEDIA_PROTOCOL_VERSION || !transport ||
+            "storage_type" in v || "storage_protocol_version" in v) {
+          throw new LocalizedError("INVALID_MEDIA_METADATA", { pluginId, version: v.version });
+        }
+        storageMeta = {
+          media_protocol_version: MEDIA_PROTOCOL_VERSION,
+          transport,
+        };
+      } else if (isStorage) {
         if (v.mode !== "managed") {
           throw new LocalizedError("INVALID_TYPE_MODE_PAIRING", {
             pluginId, version: v.version, type, mode: v.mode,
@@ -1437,6 +1472,15 @@
       const platformBuckets = new Map();
       const artifacts = v.artifacts.map((artifact) => {
         const normalized = normalizeArtifact(artifact, repo, v.version, v.mode);
+        if (!seenFiles.has(normalized.file) && isMedia) {
+          const minService = normalized.min_service_version;
+          if (!minService ||
+              compareSemVerAsc(parseReleaseSemVer(minService), parseReleaseSemVer(MEDIA_MIN_SERVICE_VERSION)) < 0) {
+            throw new LocalizedError("INVALID_MEDIA_ARTIFACT_BOUND", {
+              pluginId, version: v.version, file: normalized.file,
+            });
+          }
+        }
         if (!seenFiles.has(normalized.file) && isStorage) {
           const minService = normalized.min_service_version;
           if (!minService ||
@@ -1808,6 +1852,7 @@
           ["ImageTextToVector", t("catalog.typeOptionImageTextToVector")],
           ["GeoDetect", t("catalog.typeOptionGeoDetect")],
           ["Storage", t("catalog.typeOptionStorage")],
+          ["MediaProcessing", t("catalog.typeOptionMediaProcessing")],
         ],
         state.filters.type,
         t("catalog.typeAria"),
@@ -2205,6 +2250,12 @@
       metaNodes.push(
         el("dt", { text: t("detail.storageProtocolVersion") }),
         el("dd", { class: "mono", text: ver.storage_protocol_version })
+      );
+    }
+    if (ver.media_protocol_version) {
+      metaNodes.push(
+        el("dt", { text: t("detail.mediaProtocolVersion") }),
+        el("dd", { class: "mono", text: ver.media_protocol_version })
       );
     }
     if (ver.transport && typeof ver.transport === "object") {

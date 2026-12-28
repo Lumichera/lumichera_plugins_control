@@ -164,7 +164,8 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
   - `schema_version` must be integer `1`, `kind` must be `"expand"`, `protocol_version` must be `"1"`, and `name` must be at most **32 bytes** in UTF-8.
   - **Plugin type and execution mode must match**:
     - `Storage`: must use `managed` (managed by the Lumichera service), declare `storage_type`, `storage_protocol_version: "1"`, `transport` as `grpc/1/mtls`, and `compatibility.min_service_version >= 1.5.0` (release manifest must match); `runtime.args` must include `--bootstrap-stdin` and `${PORT}`; `auto_start` must not be `false`; `health.path` must be omitted or empty; `config_schema`, if provided, is strictly validated.
-    - `FaceDetect`, `ImageTextToVector`, `GeoDetect`: must use `external` mode and must not declare Storage fields or `config_schema`.
+    - `MediaProcessing`: must use `managed`, declare `media_protocol_version: "1"`, `transport` as `grpc/1/mtls`, and `compatibility.min_service_version >= 1.5.0` (release manifest must match); `runtime.args` must include `--bootstrap-stdin` and `${PORT}`; `health.path` must be omitted or empty; it must not declare `storage_type`, `storage_protocol_version` or `config_schema`. Verification reports and public summaries carry `media_protocol_version` and `transport`.
+    - `FaceDetect`, `ImageTextToVector`, `GeoDetect`: must use `external` mode and must not declare Storage / MediaProcessing fields or `config_schema`.
     - `Backup` no longer accepts new releases, and the legacy `storage_drivers` field is rejected.
 - **Entrypoints & bundled models**:
   - For `managed` plugins with `runtime.env_type` set to `binary` or `venv`, the tool locates the entrypoint from `runtime.command`.

@@ -34,6 +34,9 @@ from app.config import (
     CATALOG_TARGET_FORMAT,
     EXPAND_MODES,
     EXPAND_TYPE_MODES,
+    GRPC_MANAGED_EXPAND_TYPES,
+    MEDIA_MIN_SERVICE_VERSION,
+    MEDIA_PROTOCOL_VERSION,
     PUBLISHABLE_EXPAND_TYPES,
     REVOCATIONS_TARGET_FORMAT,
     REVOCATION_SCOPES,
@@ -105,7 +108,7 @@ def _is_legacy_catalog_exempt(
     release_id: int,
     artifacts: list[dict[str, Any]],
 ) -> bool:
-    if plugin_type == "Storage":
+    if plugin_type in GRPC_MANAGED_EXPAND_TYPES:
         return False
     actual_artifacts = sorted(
         (art.get("asset_id"), art.get("size"), art.get("sha256")) for art in artifacts
@@ -257,6 +260,7 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                 )
 
             is_storage = plugin_type == "Storage"
+            is_media = plugin_type == "MediaProcessing"
             if is_storage:
                 if mode != "managed":
                     raise PanelBuildError(
@@ -282,12 +286,37 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                     raise PanelBuildError(
                         f"{v_prefix} ({ver_str}).transport 无效: {exc}"
                     ) from exc
+            elif is_media:
+                if mode != "managed":
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).mode 无效: MediaProcessing 版本只允许 managed（收到 {mode!r}）"
+                    )
+                for key in ("storage_type", "storage_protocol_version"):
+                    if key in ver:
+                        raise PanelBuildError(
+                            f"{v_prefix} ({ver_str}) 为 MediaProcessing 版本，不得声明 {key}"
+                        )
+                raw_mpv = ver.get("media_protocol_version")
+                if not isinstance(raw_mpv, str) or raw_mpv.strip() != MEDIA_PROTOCOL_VERSION:
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).media_protocol_version 必须为字符串 {MEDIA_PROTOCOL_VERSION!r}"
+                    )
+                try:
+                    normalize_transport(ver.get("transport"))
+                except ManifestValidationError as exc:
+                    raise PanelBuildError(
+                        f"{v_prefix} ({ver_str}).transport 无效: {exc}"
+                    ) from exc
             else:
                 for key in ("storage_type", "storage_protocol_version", "transport"):
                     if key in ver:
                         raise PanelBuildError(
                             f"{v_prefix} ({ver_str}) 为非 Storage 版本，不得声明 {key}"
                         )
+            if not is_media and "media_protocol_version" in ver:
+                raise PanelBuildError(
+                    f"{v_prefix} ({ver_str}) 为非 MediaProcessing 版本，不得声明 media_protocol_version"
+                )
 
             commit_sha = ver.get("commit_sha")
             if not isinstance(commit_sha, str) or not _SHA1_LOWER_RE.fullmatch(commit_sha):
@@ -341,21 +370,22 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                     strict_release_semver=True,
                     error_cls=PanelBuildError,
                 )
-                if is_storage:
+                if is_storage or is_media:
+                    floor_text = STORAGE_MIN_SERVICE_VERSION if is_storage else MEDIA_MIN_SERVICE_VERSION
                     if not art_min:
                         raise PanelBuildError(
                             f"{a_prefix} ({filename}).min_service_version 为必填项且不得为 null/空串"
                         )
                     try:
                         art_min_sv = parse_release_version(art_min)
-                        floor_sv = parse_semver(STORAGE_MIN_SERVICE_VERSION)
+                        floor_sv = parse_semver(floor_text)
                     except ValueError as exc:
                         raise PanelBuildError(
                             f"{a_prefix} ({filename}).min_service_version 无效: {exc}"
                         ) from exc
                     if compare_semver(art_min_sv, floor_sv) < 0:
                         raise PanelBuildError(
-                            f"{a_prefix} ({filename}).min_service_version ({art_min}) 不得低于 {STORAGE_MIN_SERVICE_VERSION}"
+                            f"{a_prefix} ({filename}).min_service_version ({art_min}) 不得低于 {floor_text}"
                         )
 
                 try:
@@ -377,7 +407,7 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
             required_mode = EXPAND_TYPE_MODES[plugin_type]
             if mode != required_mode:
                 legacy_ok = (
-                    plugin_type != "Storage"
+                    plugin_type not in GRPC_MANAGED_EXPAND_TYPES
                     and mode == "managed"
                     and _is_legacy_catalog_exempt(
                         plugin_id,
@@ -391,7 +421,7 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                     )
                 )
                 if not legacy_ok:
-                    if plugin_type != "Storage" and mode == "managed":
+                    if plugin_type not in GRPC_MANAGED_EXPAND_TYPES and mode == "managed":
                         raise PanelBuildError(
                             f"{v_prefix} ({ver_str}) 类型 {plugin_type} 不得使用 managed（ErrManagedNonStorage）"
                         )
@@ -641,7 +671,7 @@ def _check_report_signed_identity(
     if rep["type"] != cat_plugin["type"] or rep["mode"] != cat_ver["mode"] or rep["channel"] != cat_ver["channel"]:
         return "验包报告的 type、mode 或 channel 与签名目录不一致"
 
-    for key in ("storage_type", "storage_protocol_version", "transport"):
+    for key in ("storage_type", "storage_protocol_version", "media_protocol_version", "transport"):
         rep_val = rep.get(key)
         cat_val = cat_ver.get(key)
         if key == "transport" and rep_val is not None and cat_val is not None:

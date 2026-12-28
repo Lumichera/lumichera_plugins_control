@@ -600,6 +600,7 @@ def verify_release(
                             "name",
                             "storage_type",
                             "storage_protocol_version",
+                            "media_protocol_version",
                             "transport",
                         ):
                             if manifest.get(key) != canonical_manifest.get(key):
@@ -721,6 +722,11 @@ def verify_release(
         **(
             {"storage_protocol_version": manifest_meta["storage_protocol_version"]}
             if manifest_meta.get("storage_protocol_version")
+            else {}
+        ),
+        **(
+            {"media_protocol_version": manifest_meta["media_protocol_version"]}
+            if manifest_meta.get("media_protocol_version")
             else {}
         ),
         **(
@@ -921,7 +927,7 @@ def _build_public_verification_output(raw: dict[str, Any], *, from_public_summar
         "error_count": error_count,
         "warning_count": warning_count,
     }
-    for key in ("storage_type", "storage_protocol_version"):
+    for key in ("storage_type", "storage_protocol_version", "media_protocol_version"):
         val = raw.get(key)
         if val is None or val == "":
             continue

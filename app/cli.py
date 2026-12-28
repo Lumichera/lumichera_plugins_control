@@ -216,6 +216,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         output["transport"] = manifest.get("transport")
         if manifest.get("config_schema"):
             output["config_schema"] = manifest["config_schema"]
+    elif manifest["type"] == "MediaProcessing":
+        output["media_protocol_version"] = manifest.get("media_protocol_version", "")
+        output["transport"] = manifest.get("transport")
     if args.json:
         print(_dump_json(output))
         return 0
@@ -227,9 +230,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     print(f"version      : {output['version']}")
     print(f"mode         : {output['mode']}")
     print(f"protocol     : {output['protocol_version']}")
-    if manifest["type"] == "Storage":
-        print(f"storage_type : {output['storage_type']}")
-        print(f"storage_proto: {output['storage_protocol_version']}")
+    if manifest["type"] in ("Storage", "MediaProcessing"):
+        if manifest["type"] == "Storage":
+            print(f"storage_type : {output['storage_type']}")
+            print(f"storage_proto: {output['storage_protocol_version']}")
+        else:
+            print(f"media_proto  : {output['media_protocol_version']}")
         transport = output.get("transport") or {}
         print(
             "transport    : "
@@ -457,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--assets-dir", default="", help="下载后的 ZIP 附件目录（默认取 release-assets.json 所在目录）")
     p_verify.add_argument("--expected-version", default="", help="预期发布版本（无 v 前缀、无 +build 的 SemVer）")
     p_verify.add_argument("--tag", default="", help="GitHub Release Tag（如 v1.2.0 或 v1.3.0-beta.1）")
-    p_verify.add_argument("--expected-type", default="", help="预期能力类型（FaceDetect / ImageTextToVector / GeoDetect / Storage）")
+    p_verify.add_argument("--expected-type", default="", help="预期能力类型（FaceDetect / ImageTextToVector / GeoDetect / Storage / MediaProcessing）")
     p_verify.add_argument("--expected-mode", default="", help="预期运行模式（managed / external）")
     pre_group = p_verify.add_mutually_exclusive_group()
     pre_group.add_argument("--prerelease", dest="prerelease", action="store_true", default=None, help="GitHub Release 标记为 Pre-release")

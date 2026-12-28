@@ -164,7 +164,8 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
   - `schema_version` 为整数 `1`，`kind` 为 `"expand"`，`protocol_version` 为 `"1"`，插件名 `name` 的 UTF-8 长度不超过 **32 字节**。
   - **支持的类型与运行方式必须配对**：
     - `Storage`：只能使用 `managed`（由 Lumichera 服务托管），且必须声明 `storage_type`、`storage_protocol_version: "1"`、`transport` 为 `grpc/1/mtls`、`compatibility.min_service_version >= 1.5.0`（发布清单里的最低版本也要一致）；`runtime.args` 必须包含 `--bootstrap-stdin` 和 `${PORT}`；`auto_start` 不能为 `false`；`health.path` 必须省略或为空；如提供 `config_schema`，会按严格规则校验。
-    - `FaceDetect`、`ImageTextToVector`、`GeoDetect`：只能使用 `external`（外部运行），不能声明 Storage 字段和 `config_schema`。
+    - `MediaProcessing`：只能使用 `managed`，且必须声明 `media_protocol_version: "1"`、`transport` 为 `grpc/1/mtls`、`compatibility.min_service_version >= 1.5.0`（发布清单里的最低版本也要一致）；`runtime.args` 必须包含 `--bootstrap-stdin` 和 `${PORT}`；`health.path` 必须省略或为空；不能声明 `storage_type`、`storage_protocol_version` 和 `config_schema`。验包报告与公开摘要会带上 `media_protocol_version` 与 `transport`。
+    - `FaceDetect`、`ImageTextToVector`、`GeoDetect`：只能使用 `external`（外部运行），不能声明 Storage / MediaProcessing 字段和 `config_schema`。
     - `Backup` 已停止接受新发布；旧字段 `storage_drivers` 也不再接受。
 - **启动文件与模型**：
   - 对于 `managed` 插件且 `runtime.env_type` 为 `binary` 或 `venv` 时，会按 `runtime.command` 查找启动文件。
