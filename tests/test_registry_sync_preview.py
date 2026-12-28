@@ -480,6 +480,27 @@ class RegistrySyncPreviewTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("错误", stderr_buf.getvalue())
 
+    def test_online_sync_rebuilds_corrupted_static_asset(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            repo = _TestTufRepo(base / "site")
+            root_path = base / "1.root.json"
+            root_path.write_bytes(repo.root_bytes)
+            repo.publish(_make_catalog(1, version="1.0.0", release_id=464333270), _make_revocations(1))
+            server, url = _start_static_server(base / "site")
+            try:
+                first = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=base / "cache")
+                asset = first.site_dir / "assets" / "panel.js"
+                original = asset.read_bytes()
+                asset.write_bytes(b"")
+                second = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=base / "cache")
+                self.assertFalse(second.used_fallback)
+                self.assertNotEqual(second.site_dir, first.site_dir)
+                self.assertEqual((second.site_dir / "assets" / "panel.js").read_bytes(), original)
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_running_preview_survives_repeat_and_newer_syncs(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

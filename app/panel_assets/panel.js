@@ -1200,15 +1200,16 @@
       }
     }
     return {
-      major: Number(m[1]),
-      minor: Number(m[2]),
-      patch: Number(m[3]),
+      major: m[1],
+      minor: m[2],
+      patch: m[3],
       pre,
     };
   }
 
   function compareSemVerAsc(a, b) {
     for (const k of ["major", "minor", "patch"]) {
+      if (a[k].length !== b[k].length) return a[k].length < b[k].length ? -1 : 1;
       if (a[k] !== b[k]) return a[k] < b[k] ? -1 : 1;
     }
     if (a.pre.length === 0 && b.pre.length === 0) return 0;

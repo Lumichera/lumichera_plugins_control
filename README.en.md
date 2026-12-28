@@ -88,6 +88,8 @@ python -m app sync-preview --sync-only --json
 - **Offline fallback**: If syncing fails, it automatically falls back to the last locally cached snapshot—but only if the source URL, trust config, and file integrity checks all match.
 - **Clean caching**: Snapshots live under `.panel-cache/snapshots/`, with `.panel-cache/state.json` updated atomically so files from different batches never mix. Snapshots currently being previewed are protected from cleanup.
 
+Panel verification checks digests for HTML, JavaScript, CSS, and the placeholder icon. After upgrading, older caches without these digests cannot be used for offline fallback. Run `sync-preview` once while online to rebuild the cache before using it offline.
+
 > Note: `sync-preview` does not download public verification reports, so `items` in the generated `data/verifications.json` is `[]`. To display verification results on the panel, use `build-panel --verifications` (see [Scenario 4](#scenario-4-manually-build-verify-and-publish-the-panel)).
 
 ### Common Flags
@@ -158,12 +160,12 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
 - **Basic safety & size limits**:
   - Compressed archive size and total uncompressed size must each be **512 MiB or less**.
   - At most **10,000** archive entries; `manifest.json` must be **256 KiB or less**.
-  - Rejects unsafe paths, symlinks, and duplicate paths (or file/directory collisions) after normalization; checks actual uncompressed size and CRC checksums.
+  - Rejects unsafe paths, symlinks, and duplicate paths (or file/directory collisions) after normalization; checks ZIP file headers, actual uncompressed size, and CRC checksums for files and explicit directories; directory entries must be empty. All targets reject NUL bytes in original paths; Windows, `any`, and unspecified targets also reject path segments ending in a dot or space or containing control characters U+0001–U+001F or `: < > | " ? *`.
 - **Manifest file (`manifest.json`)**:
-  - Must be UTF-8 encoded. Placing it at the **ZIP root** is strongly recommended (a single top-level wrapper folder is tolerated by `inspect`, but official Registry auto-discovery requires the root and `verify-release` warns about wrappers).
+  - Must be UTF-8 encoded strict JSON, with no duplicate object keys or nonstandard constants such as `NaN` and `Infinity`. Placing it at the **ZIP root** is strongly recommended (a single top-level wrapper folder is tolerated by `inspect`, but official Registry auto-discovery requires the root and `verify-release` warns about wrappers).
   - `schema_version` must be integer `1`, `kind` must be `"expand"`, `protocol_version` must be `"1"`, and `name` must be at most **32 bytes** in UTF-8.
   - **Plugin type and execution mode must match**:
-    - `Storage`: must use `managed` (managed by the Lumichera service), declare `storage_type`, `storage_protocol_version: "1"`, `transport` as `grpc/1/mtls`, and `compatibility.min_service_version >= 1.5.0` (release manifest must match); `runtime.args` must include `--bootstrap-stdin` and `${PORT}`; `auto_start` must not be `false`; `health.path` must be omitted or empty; `config_schema`, if provided, is strictly validated.
+    - `Storage`: must use `managed` (managed by the Lumichera service), declare `storage_type`, `storage_protocol_version: "1"`, `transport` as `grpc/1/mtls`, and `compatibility.min_service_version >= 1.5.0` (release manifest must match); `runtime.args` must include `--bootstrap-stdin` and `${PORT}`; `auto_start` must not be `false`; `health.path` must be omitted or empty; `config_schema` is required and strictly validated.
     - `MediaProcessing`: must use `managed`, declare `media_protocol_version: "1"`, `transport` as `grpc/1/mtls`, and `compatibility.min_service_version >= 1.5.0` (release manifest must match); `runtime.args` must include `--bootstrap-stdin` and `${PORT}`; `health.path` must be omitted or empty; it must not declare `storage_type`, `storage_protocol_version` or `config_schema`. Verification reports and public summaries carry `media_protocol_version` and `transport`.
     - `FaceDetect`, `ImageTextToVector`, `GeoDetect`: must use `external` mode and must not declare Storage / MediaProcessing fields or `config_schema`.
     - `Backup` no longer accepts new releases, and the legacy `storage_drivers` field is rejected.

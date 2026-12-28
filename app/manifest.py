@@ -26,6 +26,7 @@ import stat
 import struct
 import zipfile
 import zlib
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO
@@ -1500,6 +1501,8 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
             config_schema = _normalize_rel_path(
                 raw_schema.strip(), allow_dot=False, field_name="config_schema"
             )
+        if not config_schema:
+            raise ManifestValidationError("Storage 插件必须声明 config_schema")
     else:
         for key in ("storage_type", "storage_protocol_version", "transport"):
             if key in raw:
@@ -1580,11 +1583,9 @@ def parse_manifest_json(text: str) -> dict[str, Any]:
     if not text or not text.strip():
         raise ManifestValidationError("manifest JSON 不能为空")
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ManifestValidationError(
-            f"manifest JSON 格式错误: {exc.msg}（第 {exc.lineno} 行）"
-        ) from exc
+        data = _strict_json_loads(text, "manifest")
+    except ValueError as exc:
+        raise ManifestValidationError(f"manifest {exc}") from exc
     return validate_manifest(data)
 
 
@@ -1634,8 +1635,7 @@ def default_manifest(
         norm_storage = storage_type.strip().lower() or "acme"
         doc["storage_protocol_version"] = STORAGE_PROTOCOL_VERSION
         doc["storage_type"] = norm_storage
-        if config_schema:
-            doc["config_schema"] = config_schema
+        doc["config_schema"] = config_schema or "config.schema.json"
         doc["mode"] = resolved_mode
         if compatibility is not None:
             if compatibility:
@@ -1669,10 +1669,7 @@ def default_manifest(
         if required_files is not None:
             rt["required_files"] = list(required_files)
         else:
-            req = [cmd]
-            if config_schema:
-                req.append(config_schema)
-            rt["required_files"] = req
+            rt["required_files"] = [cmd, doc["config_schema"]]
         doc["runtime"] = rt
         doc["transport"] = dict(STORAGE_TRANSPORT)
     elif is_media:
@@ -1770,6 +1767,22 @@ def _normalize_zip_entry_path(raw: str) -> tuple[str, bool]:
     return "/".join(cleaned), is_dir
 
 
+def _check_zip_path_conflicts(files: dict[str, zipfile.ZipInfo], dirs: set[str], *, windows: bool = False) -> None:
+    file_paths: set[str] = set()
+    for path in files:
+        key = path.lower() if windows else path
+        if key in file_paths:
+            raise ManifestValidationError(f"压缩包存在规范化重名文件冲突: {path!r}")
+        file_paths.add(key)
+    dir_paths = {path.lower() if windows else path for path in dirs}
+    paths = sorted(file_paths | dir_paths)
+    for path in file_paths:
+        prefix = path + "/"
+        index = bisect_left(paths, prefix)
+        if path in dir_paths or (index < len(paths) and paths[index].startswith(prefix)):
+            raise ManifestValidationError(f"压缩包存在文件与目录同名冲突: {path!r}")
+
+
 def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
     mode = info.external_attr >> 16
     return stat.S_ISLNK(mode)
@@ -1862,6 +1875,11 @@ def _verify_zip_member_decompression(
     limit_label = f"{limit_mb} MB" if limit_mb > 0 else f"{max_uncompressed_bytes} 字节"
 
     if info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        try:
+            with zf.open(info, "r"):
+                pass
+        except (zipfile.BadZipFile, RuntimeError, OSError, UnicodeDecodeError) as exc:
+            raise ManifestValidationError(f"压缩包成员 {norm_path!r} 文件头无效或无法读取: {exc}") from exc
         stream.seek(info.header_offset)
         local_hdr = stream.read(30)
         if len(local_hdr) < 30 or local_hdr[:4] != b"PK\x03\x04":
@@ -1939,7 +1957,7 @@ def _verify_zip_member_decompression(
                 crc = zlib.crc32(chunk, crc)
     except ManifestValidationError:
         raise
-    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+    except (zipfile.BadZipFile, RuntimeError, OSError, UnicodeDecodeError) as exc:
         raise ManifestValidationError(f"压缩包成员 {norm_path!r} 读取失败或已损坏: {exc}") from exc
 
     if actual != info.file_size:
@@ -1961,8 +1979,8 @@ def inspect_expand_zip(
     """对扩展 ZIP 安装包执行完整静态安全与契约检查（不执行包内程序）。"""
     try:
         zf = zipfile.ZipFile(stream)
-    except zipfile.BadZipFile as exc:
-        raise ManifestValidationError("上传的安装包不是合法的 ZIP 压缩包") from exc
+    except (zipfile.BadZipFile, UnicodeDecodeError) as exc:
+        raise ManifestValidationError("上传的安装包不是合法的 ZIP 压缩包或包含无效的文件名编码") from exc
 
     with zf:
         infos = zf.infolist()
@@ -1973,13 +1991,19 @@ def inspect_expand_zip(
 
         files: dict[str, zipfile.ZipInfo] = {}
         dirs: set[str] = set()
+        entries: list[tuple[str, zipfile.ZipInfo]] = []
         declared_total = 0
 
         for info in infos:
+            if "\x00" in info.orig_filename:
+                raise ManifestValidationError(f"ZIP 包含非法空字符条目: {info.orig_filename!r}")
             if _is_zip_symlink(info):
                 raise ManifestValidationError(f"压缩包禁止符号链接 (symlink): {info.filename!r}")
             norm_path, is_dir = _normalize_zip_entry_path(info.filename)
+            entries.append((norm_path, info))
             if is_dir or info.is_dir():
+                if info.file_size != 0:
+                    raise ManifestValidationError(f"压缩包目录条目必须为空: {info.orig_filename!r}")
                 if norm_path:
                     dirs.add(norm_path)
                 continue
@@ -1994,9 +2018,11 @@ def inspect_expand_zip(
                 )
             files[norm_path] = info
 
-        # 独立核实每个文件的真实解压字节数、CRC32 与声明大小一致性，防止伪造 ZIP 头的 Zip Bomb
+        _check_zip_path_conflicts(files, dirs)
+
+        # 独立核实所有条目的真实解压字节数、CRC32 与声明大小一致性，防止伪造 ZIP 头的 Zip Bomb
         actual_total = 0
-        for norm_path, info in files.items():
+        for norm_path, info in entries:
             entry_bytes = _verify_zip_member_decompression(
                 stream,
                 zf,
@@ -2034,6 +2060,21 @@ def inspect_expand_zip(
             raise ManifestValidationError("manifest.json 必须是 UTF-8 编码") from exc
 
         manifest = parse_manifest_json(text)
+        effective_os = target_os.strip().lower()
+        compat_os = [item.lower() for item in ((manifest.get("compatibility") or {}).get("os") or [])]
+        target_os_set = {effective_os} if effective_os else set(compat_os)
+        if not target_os_set or "any" in target_os_set or "windows" in target_os_set:
+            for info in infos:
+                if any(char in ':<>|"?*' or ord(char) < 32 for char in info.orig_filename):
+                    raise ManifestValidationError(
+                        f"Windows 目标的 ZIP 路径包含非法字符: {info.orig_filename!r}"
+                    )
+                parts = info.orig_filename.replace("\\", "/").split("/")
+                if any(part not in ("", ".") and part.endswith((".", " ")) for part in parts):
+                    raise ManifestValidationError(
+                        f"Windows 目标的 ZIP 路径段禁止以点或空格结尾: {info.orig_filename!r}"
+                    )
+            _check_zip_path_conflicts(files, dirs, windows=True)
 
         # 校验包内图标（与后台图标共用魔数与完整 SVG 安全规则）
         icon_payload: tuple[str, bytes] | None = None
@@ -2085,10 +2126,6 @@ def inspect_expand_zip(
 
         warnings: list[str] = []
         mode = manifest["mode"]
-        compat = manifest.get("compatibility") or {}
-        compat_os = [item.lower() for item in (compat.get("os") or [])]
-        effective_os = target_os.strip().lower()
-        target_os_set = {effective_os} if effective_os else set(compat_os)
         checked_os_scope = sorted(target_os_set) if target_os_set else ["any"]
         command_exact_match: bool | None = None
         command_has_unix_exec_bit: bool | None = None

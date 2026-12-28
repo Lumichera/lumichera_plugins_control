@@ -4,7 +4,9 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
+import tracemalloc
 import unittest
 import zipfile
 from contextlib import redirect_stdout
@@ -17,6 +19,7 @@ from app.manifest import (
     ManifestValidationError,
     default_manifest,
     inspect_expand_zip,
+    parse_manifest_json,
     validate_config_schema_bytes,
     validate_manifest,
 )
@@ -252,6 +255,16 @@ def _revocations() -> dict:
 
 
 class StorageManifestTest(unittest.TestCase):
+    def test_storage_requires_config_schema(self):
+        manifest = _valid_storage_manifest()
+        manifest.pop("config_schema")
+        with self.assertRaisesRegex(ManifestValidationError, "config_schema"):
+            validate_manifest(manifest)
+        # 模板默认生成 config.schema.json，保证新建的 Storage 模板合法
+        template = validate_manifest(default_manifest(expand_id="acme_storage", expand_type="Storage", name="Acme"))
+        self.assertEqual(template["config_schema"], "config.schema.json")
+        self.assertIn("config.schema.json", template["runtime"]["required_files"])
+
     def test_default_manifest_templates_are_type_aware(self):
         storage_doc = default_manifest(
             expand_id="acme_storage",
@@ -503,6 +516,172 @@ class StorageManifestTest(unittest.TestCase):
                             raw, "config.schema.json", storage_type="acme", require_driver_type=True
                         )
 
+    def test_inspect_zip_rejects_file_directory_path_conflicts(self):
+        cases = [
+            ("extra", "extra/"),
+            ("extra/", "extra"),
+            ("extra", "extra/child"),
+            ("extra/child", "extra"),
+            ("extra", "extra/nested/"),
+            ("extra/nested/", "extra"),
+            ("extra", "extra-other", "extra/child"),
+            ("extra/child", "extra-other", "extra"),
+        ]
+        for entries in cases:
+            with self.subTest(entries=entries):
+                stream = io.BytesIO()
+                with zipfile.ZipFile(stream, "w") as archive:
+                    for entry in entries:
+                        archive.writestr(entry, b"")
+                stream.seek(0)
+                with self.assertRaisesRegex(ManifestValidationError, "文件与目录同名冲突"):
+                    inspect_expand_zip(stream)
+
+    def test_zip_path_conflicts_respect_target_platform(self):
+        cases = [
+            ("extra", "EXTRA/child"),
+            ("EXTRA/child", "extra"),
+            ("extra", "EXTRA/"),
+            ("EXTRA/", "extra"),
+            ("extra", "EXTRA"),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            for entries in cases:
+                with self.subTest(entries=entries):
+                    _write_zip(package, _valid_storage_manifest(), schema_bytes=_schema_bytes(_valid_schema()))
+                    with zipfile.ZipFile(package, "a") as archive:
+                        for entry in entries:
+                            archive.writestr(entry, b"")
+                    for target in ("windows", "any", ""):
+                        with self.subTest(target=target), package.open("rb") as stream:
+                            with self.assertRaises(ManifestValidationError):
+                                inspect_expand_zip(stream, target_os=target)
+                    with package.open("rb") as stream:
+                        inspect_expand_zip(stream, target_os="linux")
+
+    def test_windows_rejects_path_segments_ending_in_dot_or_space(self):
+        cases = [
+            ("extra", "extra."), ("extra.", "extra"),
+            ("extra", "extra "), ("extra ", "extra"),
+            ("extra", "extra./child"), ("extra./child", "extra"),
+            ("extra", "extra /child"), ("extra /child", "extra"),
+            ("nested /child/",), ("nested/child./",),
+            ("./nested /child",), ("nested.\\child",),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            for entries in cases:
+                with self.subTest(entries=entries):
+                    _write_zip(package, _valid_storage_manifest(), schema_bytes=_schema_bytes(_valid_schema()))
+                    with zipfile.ZipFile(package, "a") as archive:
+                        for entry in entries:
+                            info = zipfile.ZipInfo(entry)
+                            info.filename = entry
+                            archive.writestr(info, b"")
+                    invalid = next(entry for entry in entries if any(
+                        part not in ("", ".") and part.endswith((".", " "))
+                        for part in entry.replace("\\", "/").split("/")
+                    ))
+                    for target in ("windows", "any", ""):
+                        with self.subTest(target=target), package.open("rb") as stream:
+                            with self.assertRaises(ManifestValidationError) as error:
+                                inspect_expand_zip(stream, target_os=target)
+                            self.assertIn(repr(invalid), str(error.exception))
+                    with package.open("rb") as stream:
+                        inspect_expand_zip(stream, target_os="linux")
+
+    def test_windows_rejects_illegal_path_characters(self):
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            for char in ':<>|"?*':
+                invalid = f"dir/a{char}b"
+                for entries in ((invalid,), (invalid, "dir/a_b"),
+                                ("dir/a_b", invalid), (invalid, "dir/a_b/child"),
+                                (f"dir/a{char}b/child",)):
+                    with self.subTest(entries=entries):
+                        _write_zip(package, _valid_storage_manifest(), schema_bytes=_schema_bytes(_valid_schema()))
+                        with zipfile.ZipFile(package, "a") as archive:
+                            for entry in entries:
+                                archive.writestr(entry, b"")
+                        for target in ("windows", "any", ""):
+                            with self.subTest(target=target), package.open("rb") as stream:
+                                with self.assertRaises(ManifestValidationError) as error:
+                                    inspect_expand_zip(stream, target_os=target)
+                                self.assertIn(repr(entries[0] if char in entries[0] else entries[1]), str(error.exception))
+                        with package.open("rb") as stream:
+                            inspect_expand_zip(stream, target_os="linux")
+
+    def test_zip_rejects_nul_in_original_filename_on_all_targets(self):
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            _write_zip(package, _valid_storage_manifest(), schema_bytes=_schema_bytes(_valid_schema()))
+            with zipfile.ZipFile(package, "a") as archive:
+                archive.writestr("dir/a#b", b"0")
+            raw = package.read_bytes()
+            self.assertEqual(raw.count(b"dir/a#b"), 2)
+            package.write_bytes(raw.replace(b"dir/a#b", b"dir/a\x00b"))
+            with zipfile.ZipFile(package) as archive:
+                info = archive.infolist()[-1]
+                self.assertEqual(info.orig_filename, "dir/a\x00b")
+                self.assertEqual(info.filename, "dir/a")
+            for target in ("windows", "linux", "any", ""):
+                with self.subTest(target=target), package.open("rb") as stream:
+                    with self.assertRaises(ManifestValidationError) as error:
+                        inspect_expand_zip(stream, target_os=target)
+                    self.assertIn(repr("dir/a\x00b"), str(error.exception))
+
+    def test_windows_rejects_control_characters_in_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            for char in ("\x01", "\t", "\n", "\x1f"):
+                for invalid in (f"dir/a{char}b", f"dir/a{char}b/child", f"dir/a{char}b/"):
+                    with self.subTest(entry=repr(invalid)):
+                        _write_zip(package, _valid_storage_manifest(), schema_bytes=_schema_bytes(_valid_schema()))
+                        with zipfile.ZipFile(package, "a") as archive:
+                            archive.writestr(invalid, b"")
+                        for target in ("windows", "any", ""):
+                            with self.subTest(target=target), package.open("rb") as stream:
+                                with self.assertRaises(ManifestValidationError) as error:
+                                    inspect_expand_zip(stream, target_os=target)
+                                self.assertIn(repr(invalid), str(error.exception))
+                        with package.open("rb") as stream:
+                            inspect_expand_zip(stream, target_os="linux")
+
+    def test_windows_path_rules_follow_manifest_when_target_unspecified(self):
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            for systems, rejected in (([], True), (["any"], True), (["linux"], False)):
+                with self.subTest(systems=systems):
+                    manifest = _valid_storage_manifest()
+                    manifest["compatibility"]["os"] = systems
+                    _write_zip(package, manifest, schema_bytes=_schema_bytes(_valid_schema()))
+                    with zipfile.ZipFile(package, "a") as archive:
+                        archive.writestr("extra./child", b"")
+                    with package.open("rb") as stream:
+                        if rejected:
+                            with self.assertRaises(ManifestValidationError):
+                                inspect_expand_zip(stream)
+                        else:
+                            inspect_expand_zip(stream)
+
+    def test_zip_deep_paths_do_not_expand_all_parent_prefixes(self):
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root) / "package.zip"
+            _write_zip(package, _valid_storage_manifest(), schema_bytes=_schema_bytes(_valid_schema()))
+            with zipfile.ZipFile(package, "a") as archive:
+                archive.writestr("a/" * 3000 + "file", b"")
+                archive.writestr("extra-other", b"")
+                archive.writestr("extra/child", b"")
+            with package.open("rb") as stream:
+                tracemalloc.start()
+                try:
+                    inspect_expand_zip(stream, target_os="windows")
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+            self.assertLess(peak, 4 * 1024 * 1024)
+
     def test_inspect_zip_validates_schema_required_files_and_cli_output(self):
         valid_manifest = _valid_storage_manifest()
         schema_bytes = _schema_bytes(_valid_schema())
@@ -598,6 +777,228 @@ class StorageReleaseTest(unittest.TestCase):
         assets_path = base / "release-assets.json"
         assets_path.write_text(json.dumps(assets), encoding="utf-8")
         return assets_path, base / file_name
+
+    def test_explicit_directories_are_validated(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                for damage in ("none", "name", "data", "crc"):
+                    with self.subTest(compression=method, damage=damage):
+                        assets_path, package = self._write_release(base)
+                        data = b"hello" if damage == "data" else b""
+                        with zipfile.ZipFile(package, "a") as archive:
+                            archive.writestr("docs/", data, compress_type=method)
+                        with zipfile.ZipFile(package) as archive:
+                            info = archive.getinfo("docs/")
+                            offset = info.header_offset
+                        raw = bytearray(package.read_bytes())
+                        if damage == "name":
+                            raw[offset + 30:offset + 35] = b"data/"
+                        elif damage == "data" and method == zipfile.ZIP_STORED:
+                            raw[offset + 35] ^= 1
+                        elif damage == "crc":
+                            central = raw.rfind(b"PK\x01\x02")
+                            self.assertNotEqual(central, -1)
+                            raw[central + 16:central + 20] = b"\x01\x00\x00\x00"
+                        package.write_bytes(raw)
+                        inspect_command = ["inspect", str(package), "--os", "windows", "--json"]
+                        release_command = ["verify-release", "--plugin-id", "acme_storage",
+                                           "--release-assets", str(assets_path), "--tag", "v1.0.0", "--no-prerelease"]
+                        for command in (inspect_command, release_command):
+                            output = io.StringIO()
+                            with redirect_stdout(output):
+                                status = main(command)
+                            self.assertEqual(status, 0 if damage == "none" else 1, output.getvalue())
+                            self.assertEqual(json.loads(output.getvalue())["ok"], damage == "none")
+
+    def test_invalid_local_utf8_names_return_json_for_all_compression_methods(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+                with self.subTest(compression=method):
+                    assets_path, package = self._write_release(base)
+                    name = "说明.txt".encode("utf-8")
+                    with zipfile.ZipFile(package, "a") as archive:
+                        archive.writestr("说明.txt", b"hello", compress_type=method)
+                        offset = archive.getinfo("说明.txt").header_offset
+                    inspect_command = ["inspect", str(package), "--os", "windows", "--json"]
+                    release_command = ["verify-release", "--plugin-id", "acme_storage", "--release-assets",
+                                       str(assets_path), "--tag", "v1.0.0", "--no-prerelease"]
+                    for command in (inspect_command, release_command):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 0, output.getvalue())
+                        self.assertTrue(json.loads(output.getvalue())["ok"])
+                    with package.open("r+b") as stream:
+                        stream.seek(offset + 30)
+                        self.assertEqual(stream.read(len(name)), name)
+                        stream.seek(offset + 30)
+                        stream.write(b"\xff")
+                    report = base / f"report-{method}.json"
+                    for command in (inspect_command, release_command + ["--output", str(report)]):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 1, output.getvalue())
+                        self.assertFalse(json.loads(output.getvalue())["ok"])
+                    self.assertFalse(json.loads(report.read_text(encoding="utf-8"))["ok"])
+
+    def test_manifest_rejects_duplicate_keys_and_oversized_integer(self):
+        with self.assertRaisesRegex(ManifestValidationError, "第 2 行"):
+            parse_manifest_json('{\n"version": }')
+        original = json.dumps(_valid_storage_manifest(), ensure_ascii=False)
+        version = '"version": "1.0.0"'
+        cases = [
+            original.replace(version, '"version": "2.0.0", ' + version, 1),
+            original.replace(version, version + ', "version": "2.0.0"', 1),
+            original.replace('"runtime": {', '"runtime": {"auto_start": true, ', 1),
+            original[:-1] + ', "extension": NaN}',
+        ]
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if limit:
+            cases.append(original.replace(version, '"version": ' + "1" * (limit + 1), 1))
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for index, text in enumerate([original] + cases):
+                with self.subTest(case=index):
+                    assets_path, package = self._write_release(base)
+                    stream = io.BytesIO()
+                    with zipfile.ZipFile(package) as source, zipfile.ZipFile(stream, "w") as target:
+                        for info in source.infolist():
+                            target.writestr(info, text.encode("utf-8") if info.filename == "manifest.json" else source.read(info))
+                    package.write_bytes(stream.getvalue())
+                    report = base / f"manifest-report-{index}.json"
+                    commands = (["inspect", str(package), "--os", "windows", "--json"],
+                                ["verify-release", "--plugin-id", "acme_storage", "--release-assets", str(assets_path),
+                                 "--tag", "v1.0.0", "--no-prerelease", "--output", str(report)])
+                    for command in commands:
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 0 if index == 0 else 1, output.getvalue())
+                        self.assertEqual(json.loads(output.getvalue())["ok"], index == 0)
+                    self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["ok"], index == 0)
+
+    def test_invalid_utf8_filename_returns_json_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            assets_path, package = self._write_release(base)
+            name = "说明.txt".encode("utf-8")
+            with zipfile.ZipFile(package, "a") as archive:
+                archive.writestr("说明.txt", b"hello")
+            with package.open("rb") as stream:
+                inspect_expand_zip(stream, target_os="windows")
+            release_command = ["verify-release", "--plugin-id", "acme_storage", "--release-assets",
+                               str(assets_path), "--tag", "v1.0.0", "--no-prerelease"]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = main(release_command)
+            self.assertEqual(status, 0, output.getvalue())
+            self.assertTrue(json.loads(output.getvalue())["ok"])
+            raw = bytearray(package.read_bytes())
+            self.assertEqual(raw.count(name), 2)
+            position = raw.rfind(name)
+            raw[position] = 0xff
+            package.write_bytes(raw)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = main(["inspect", str(package), "--os", "windows", "--json"])
+            self.assertEqual(status, 1, output.getvalue())
+            self.assertFalse(json.loads(output.getvalue())["ok"])
+            report_path = base / "report.json"
+            with redirect_stdout(io.StringIO()):
+                status = main(["verify-release", "--plugin-id", "acme_storage", "--release-assets",
+                               str(assets_path), "--tag", "v1.0.0", "--no-prerelease", "--output", str(report_path)])
+            self.assertEqual(status, 1)
+            self.assertFalse(json.loads(report_path.read_text(encoding="utf-8"))["ok"])
+
+    def test_rejects_attachment_with_mismatched_local_filename(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                with self.subTest(compression=method):
+                    assets_path, package = self._write_release(base)
+                    with zipfile.ZipFile(package, "a") as archive:
+                        archive.writestr("notes.txt", b"hello", compress_type=method)
+                    inspect_command = ["inspect", str(package), "--os", "windows", "--json"]
+                    release_command = [
+                        "verify-release", "--plugin-id", "acme_storage",
+                        "--release-assets", str(assets_path), "--tag", "v1.0.0", "--no-prerelease",
+                    ]
+                    for command in (inspect_command, release_command):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 0, output.getvalue())
+                        self.assertTrue(json.loads(output.getvalue())["ok"])
+                    with zipfile.ZipFile(package) as archive:
+                        self.assertIsNone(archive.testzip())
+                        offset = archive.getinfo("notes.txt").header_offset
+                    with package.open("r+b") as stream:
+                        stream.seek(offset + 30)
+                        self.assertEqual(stream.read(9), b"notes.txt")
+                        stream.seek(offset + 30)
+                        stream.write(b"other.txt")
+                    with zipfile.ZipFile(package) as archive:
+                        self.assertEqual(archive.testzip(), "notes.txt")
+                    for command in (inspect_command, release_command):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 1, output.getvalue())
+                        self.assertFalse(json.loads(output.getvalue())["ok"])
+                        self.assertIn("notes.txt", output.getvalue())
+                    with package.open("r+b") as stream:
+                        stream.seek(offset + 30)
+                        stream.write(b"notes.txt")
+                        byte = stream.read(1)
+                        self.assertEqual(len(byte), 1)
+                        stream.seek(-1, 1)
+                        stream.write(bytes([byte[0] ^ 1]))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        status = main(inspect_command)
+                    self.assertEqual(status, 1, output.getvalue())
+                    self.assertFalse(json.loads(output.getvalue())["ok"])
+
+    def test_verify_release_rejects_nul_and_windows_control_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for entry in ("dir/a#b", "dir/a\tb"):
+                with self.subTest(entry=repr(entry)):
+                    assets_path, package = self._write_release(base)
+                    with zipfile.ZipFile(package, "a") as archive:
+                        archive.writestr(entry, b"0")
+                    if "#" in entry:
+                        raw = package.read_bytes()
+                        self.assertEqual(raw.count(b"dir/a#b"), 2)
+                        package.write_bytes(raw.replace(b"dir/a#b", b"dir/a\x00b"))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        status = main([
+                            "verify-release", "--plugin-id", "acme_storage",
+                            "--release-assets", str(assets_path), "--tag", "v1.0.0", "--no-prerelease",
+                        ])
+                    self.assertEqual(status, 1, output.getvalue())
+                    self.assertFalse(json.loads(output.getvalue())["ok"])
+
+    def test_verify_release_rejects_windows_illegal_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            assets_path, package = self._write_release(base)
+            with zipfile.ZipFile(package, "a") as archive:
+                archive.writestr("dir/a?b", b"0")
+                archive.writestr("dir/a_b", b"1")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = main([
+                    "verify-release", "--plugin-id", "acme_storage",
+                    "--release-assets", str(assets_path), "--tag", "v1.0.0", "--no-prerelease",
+                ])
+            self.assertEqual(status, 1, output.getvalue())
+            self.assertFalse(json.loads(output.getvalue())["ok"])
+            self.assertIn("dir/a?b", output.getvalue())
 
     def test_verify_release_storage_report_public_summary_and_rule_version(self):
         with tempfile.TemporaryDirectory() as root:

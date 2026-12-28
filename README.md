@@ -88,6 +88,8 @@ python -m app sync-preview --sync-only --json
 - **断网兜底**：联网同步失败时，如果本地缓存里有一份来源一致且校验通过的旧快照，工具会自动用它兜底。
 - **缓存隔离**：快照存在 `.panel-cache/snapshots/`，由 `.panel-cache/state.json` 原子记录当前生效版本，避免混用不同批次的文件；正在预览的快照不会被误删。
 
+面板校验会核对 HTML、JavaScript、CSS 和占位图的摘要。升级后，缺少这些摘要的旧缓存不能用于离线兜底；请先联网运行一次 `sync-preview`，重建缓存后再离线使用。
+
 > 注意：`sync-preview` 默认不会下载公开验包报告，因此生成的 `data/verifications.json` 中 `items` 为 `[]`。如果你希望网页上展示验包结果，请使用下文 [手动生成网页](#场景四手动生成检查和发布网页) 的 `build-panel --verifications`。
 
 ### 常用参数
@@ -158,12 +160,12 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
 - **基础安全与大小限制**：
   - 压缩包本身和解压后总大小均不能超过 **512 MiB**。
   - 包内最多 **10,000** 个文件/目录条目，`manifest.json` 不超过 **256 KiB**。
-  - 拒绝不安全路径、符号链接、规范化后重名（或文件与目录同名）的情况，同时核对解压大小与 CRC 校验值。
+  - 拒绝不安全路径、符号链接、规范化后重名（或文件与目录同名）的情况，同时核对文件和显式目录的 ZIP 文件头、解压大小与 CRC 校验值；目录条目必须为空。所有目标均禁止原始路径中的空字节；Windows、通用或未限定目标还禁止路径段以点或空格结尾，以及包含控制字符 U+0001–U+001F 或 `: < > | " ? *`。
 - **插件说明文件 `manifest.json`**：
-  - 必须是 UTF-8 编码，建议直接放在 **ZIP 根目录**（虽然兼容包在单个顶层文件夹里，但官方自动发现要求放在根目录，`verify-release` 对单层包装目录会给出警告）。
+  - 必须是 UTF-8 编码的严格 JSON，不允许对象内出现重复键或 `NaN`、`Infinity` 等非标准常量；建议直接放在 **ZIP 根目录**（虽然兼容包在单个顶层文件夹里，但官方自动发现要求放在根目录，`verify-release` 对单层包装目录会给出警告）。
   - `schema_version` 为整数 `1`，`kind` 为 `"expand"`，`protocol_version` 为 `"1"`，插件名 `name` 的 UTF-8 长度不超过 **32 字节**。
   - **支持的类型与运行方式必须配对**：
-    - `Storage`：只能使用 `managed`（由 Lumichera 服务托管），且必须声明 `storage_type`、`storage_protocol_version: "1"`、`transport` 为 `grpc/1/mtls`、`compatibility.min_service_version >= 1.5.0`（发布清单里的最低版本也要一致）；`runtime.args` 必须包含 `--bootstrap-stdin` 和 `${PORT}`；`auto_start` 不能为 `false`；`health.path` 必须省略或为空；如提供 `config_schema`，会按严格规则校验。
+    - `Storage`：只能使用 `managed`（由 Lumichera 服务托管），且必须声明 `storage_type`、`storage_protocol_version: "1"`、`transport` 为 `grpc/1/mtls`、`compatibility.min_service_version >= 1.5.0`（发布清单里的最低版本也要一致）；`runtime.args` 必须包含 `--bootstrap-stdin` 和 `${PORT}`；`auto_start` 不能为 `false`；`health.path` 必须省略或为空；必须提供 `config_schema`，并按严格规则校验。
     - `MediaProcessing`：只能使用 `managed`，且必须声明 `media_protocol_version: "1"`、`transport` 为 `grpc/1/mtls`、`compatibility.min_service_version >= 1.5.0`（发布清单里的最低版本也要一致）；`runtime.args` 必须包含 `--bootstrap-stdin` 和 `${PORT}`；`health.path` 必须省略或为空；不能声明 `storage_type`、`storage_protocol_version` 和 `config_schema`。验包报告与公开摘要会带上 `media_protocol_version` 与 `transport`。
     - `FaceDetect`、`ImageTextToVector`、`GeoDetect`：只能使用 `external`（外部运行），不能声明 Storage / MediaProcessing 字段和 `config_schema`。
     - `Backup` 已停止接受新发布；旧字段 `storage_drivers` 也不再接受。

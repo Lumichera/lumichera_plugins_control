@@ -973,6 +973,14 @@ def build_panel(
     ver_digests = _digest_pair(verifications_bytes)
     meta_digests = _digest_pair(panel_meta_bytes)
 
+    static_files = {
+        "index.html": (PANEL_ASSETS_DIR / "index.html").read_bytes(),
+        **{
+            f"assets/{name}": (PANEL_ASSETS_DIR / name).read_bytes()
+            for name in ("panel.css", "panel.js", "placeholder-icon.svg")
+        },
+    }
+
     panel_config = {
         "schema_version": 1,
         "site_title": site_title,
@@ -987,6 +995,8 @@ def build_panel(
             "revocations": rev_digests,
             "verifications": {"sha256": ver_digests["sha256"], "size": ver_digests["size"]},
             "panel_meta": {"sha256": meta_digests["sha256"], "size": meta_digests["size"]},
+            "assets": {rel: {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+                       for rel, raw in static_files.items()},
         },
     }
     panel_config_bytes = (
@@ -1000,9 +1010,8 @@ def build_panel(
     assets_out.mkdir(parents=True, exist_ok=True)
     data_out.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(PANEL_ASSETS_DIR / "index.html", output_dir / "index.html")
-    for asset_name in ("panel.css", "panel.js", "placeholder-icon.svg"):
-        shutil.copy2(PANEL_ASSETS_DIR / asset_name, assets_out / asset_name)
+    for rel, raw in static_files.items():
+        (output_dir / rel).write_bytes(raw)
 
     icons_out = output_dir / "icons"
     if icons_out.exists():
@@ -1101,6 +1110,16 @@ def verify_panel_output(
     integrity = panel_config.get("integrity")
     if not isinstance(integrity, dict):
         raise PanelBuildError("panel-config.json 缺少 integrity 字段")
+
+    assets_integrity = integrity.get("assets")
+    if not isinstance(assets_integrity, dict):
+        raise PanelBuildError("panel-config.json 的 integrity 缺少 assets")
+    for rel in ("index.html", "assets/panel.css", "assets/panel.js", "assets/placeholder-icon.svg"):
+        entry = assets_integrity.get(rel)
+        raw = raw_files[rel]
+        if (not isinstance(entry, dict) or not _is_strict_int(entry.get("size"))
+                or entry["size"] != len(raw) or entry.get("sha256") != hashlib.sha256(raw).hexdigest()):
+            raise PanelBuildError(f"{rel} 的摘要或大小与 panel-config.json 不符")
 
     data_key_map = (
         ("catalog", "data/catalog.json", True),

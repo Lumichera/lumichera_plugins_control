@@ -271,6 +271,30 @@ class PanelBuilderAndContractTest(unittest.TestCase):
             summary3 = build_panel(catalog_path=cat2_path, revocations_path=rev3_path, output_dir=out3)
             self.assertEqual(summary3["active_revocation_count"], 1)
 
+    def test_verify_panel_output_rejects_damaged_static_assets_and_missing_digests(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            (base / "cat.json").write_text(json.dumps(_sample_catalog(1)), encoding="utf-8")
+            (base / "rev.json").write_text(json.dumps(_sample_revocations(1)), encoding="utf-8")
+            out = base / "out"
+            build_panel(catalog_path=base / "cat.json", revocations_path=base / "rev.json", output_dir=out)
+
+            for rel in ("index.html", "assets/panel.js", "assets/panel.css", "assets/placeholder-icon.svg"):
+                with self.subTest(asset=rel):
+                    path = out / rel
+                    original = path.read_bytes()
+                    path.write_bytes(original + b" ")
+                    with self.assertRaises(PanelBuildError):
+                        verify_panel_output(out)
+                    path.write_bytes(original)
+
+            config_path = out / "panel-config.json"
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config["integrity"].pop("assets")
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaises(PanelBuildError):
+                verify_panel_output(out)
+
     def test_verify_panel_output_rejects_tampering_missing_and_cross_batch(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

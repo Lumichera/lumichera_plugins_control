@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache, total_ordering
 
 
@@ -20,7 +20,7 @@ class SemVer:
     minor: int
     patch: int
     prerelease: tuple[tuple[str, bool], ...] = ()
-    build: str = ""
+    build: str = field(default="", hash=False)
 
     @property
     def is_prerelease(self) -> bool:
