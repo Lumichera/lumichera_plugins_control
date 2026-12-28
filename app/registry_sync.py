@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
+from app.json_utils import strict_json_loads
 from app.panel_builder import (
     PANEL_ASSETS_DIR,
     PanelBuildError,
@@ -780,8 +781,11 @@ def _sync_and_build_snapshot_impl(
         rev_bytes = _download_verified_target(updater, "revocations.json", staged_targets)
         role_versions = _read_all_role_versions(staged_meta)
 
-        catalog_doc = json.loads(cat_bytes.decode("utf-8-sig"))
-        revocations_doc = json.loads(rev_bytes.decode("utf-8-sig"))
+        try:
+            catalog_doc = strict_json_loads(cat_bytes.decode("utf-8-sig"))
+            revocations_doc = strict_json_loads(rev_bytes.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RegistrySyncError(f"解析签名目标 JSON 失败: {exc}") from exc
         cat_stats = validate_signed_catalog(catalog_doc)
         rev_stats = validate_signed_revocations(revocations_doc)
 

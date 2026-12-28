@@ -480,6 +480,31 @@ class RegistrySyncPreviewTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("错误", stderr_buf.getvalue())
 
+    def test_signed_targets_with_invalid_json_fall_back_to_valid_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            repo = _TestTufRepo(base / "site")
+            root_path = base / "1.root.json"
+            root_path.write_bytes(repo.root_bytes)
+            catalog = _make_catalog(1, version="1.0.0", release_id=464333270)
+            revocations = _make_revocations(1)
+            repo.publish(catalog, revocations)
+            server, url = _start_static_server(base / "site")
+            try:
+                first = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=base / "cache")
+                for name in ("catalog", "revocations"):
+                    with self.subTest(target=name):
+                        invalid_cat = catalog.rstrip()[:-1] + b', "extra": NaN}' if name == "catalog" else catalog
+                        invalid_rev = revocations.rstrip()[:-1] + b', "extra": Infinity}' if name == "revocations" else revocations
+                        repo.publish(invalid_cat, invalid_rev)
+                        result = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=base / "cache")
+                        self.assertTrue(result.used_fallback)
+                        self.assertEqual(result.snapshot_id, first.snapshot_id)
+                        self.assertIn("JSON", result.fallback_reason)
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_online_sync_rebuilds_corrupted_static_asset(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

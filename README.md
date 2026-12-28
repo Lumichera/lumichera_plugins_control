@@ -162,7 +162,7 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
   - 包内最多 **10,000** 个文件/目录条目，`manifest.json` 不超过 **256 KiB**。
   - 拒绝不安全路径、符号链接、规范化后重名（或文件与目录同名）的情况，同时核对文件和显式目录的 ZIP 文件头、解压大小与 CRC 校验值；目录条目必须为空。所有目标均禁止原始路径中的空字节；Windows、通用或未限定目标还禁止路径段以点或空格结尾，以及包含控制字符 U+0001–U+001F 或 `: < > | " ? *`。
 - **插件说明文件 `manifest.json`**：
-  - 必须是 UTF-8 编码的严格 JSON，不允许对象内出现重复键或 `NaN`、`Infinity` 等非标准常量；建议直接放在 **ZIP 根目录**（虽然兼容包在单个顶层文件夹里，但官方自动发现要求放在根目录，`verify-release` 对单层包装目录会给出警告）。
+  - 必须是 UTF-8 编码的严格 JSON，不允许未配对的 Unicode 代理码位、对象内重复键或 `NaN`、`Infinity` 等非标准常量；建议直接放在 **ZIP 根目录**（虽然兼容包在单个顶层文件夹里，但官方自动发现要求放在根目录，`verify-release` 对单层包装目录会给出警告）。
   - `schema_version` 为整数 `1`，`kind` 为 `"expand"`，`protocol_version` 为 `"1"`，插件名 `name` 的 UTF-8 长度不超过 **32 字节**。
   - **支持的类型与运行方式必须配对**：
     - `Storage`：只能使用 `managed`（由 Lumichera 服务托管），且必须声明 `storage_type`、`storage_protocol_version: "1"`、`transport` 为 `grpc/1/mtls`、`compatibility.min_service_version >= 1.5.0`（发布清单里的最低版本也要一致）；`runtime.args` 必须包含 `--bootstrap-stdin` 和 `${PORT}`；`auto_start` 不能为 `false`；`health.path` 必须省略或为空；必须提供 `config_schema`，并按严格规则校验。
@@ -184,7 +184,7 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
 
 ### 1. 准备发布清单 `release-assets.json`
 
-这个文件告诉工具：本次发布包含哪些 ZIP、每个包适用于什么系统和 CPU 架构，以及兼容哪些版本的 Lumichera 服务。
+这个文件告诉工具：本次发布包含哪些 ZIP、每个包适用于什么系统和 CPU 架构，以及兼容哪些版本的 Lumichera 服务。发布清单和可选的附件身份文件须为严格 JSON，不允许重复键、未配对的 Unicode 代理码位或非标准数值常量。
 
 ```json
 {
@@ -269,6 +269,7 @@ python -m app preview-panel --dir .\dist --port 8080
 
 ### 常用输入说明
 
+- 面板 JSON 文件必须符合严格 JSON 格式，不允许重复键、非标准常量或未配对的 Unicode 代理码位。签名目录和撤销清单仍按原始字节复制。
 - `catalog.json`（`format`: `lumichera-registry-catalog/1`）至少包含一个插件，每个版本需写明 `mode`、`channel`（正式版/预发布版）、提交 SHA、Release ID 和安装包信息（最低/最高服务版本不限时填 `null` 或 `""`）。
 - `revocations.json`（`format`: `lumichera-registry-revocations/1`）包含 `rules`（按插件、版本范围或文件 SHA-256 撤销）和 `releases`（已解除的规则编号）。两个文件的 `schema_version` 均为整数 `1`，并各自维护正整数 `revision`。
 - `--verifications`：传入 `verify-release --public-output` 生成的公开验包结果（可以是单个 JSON 文件、列表 JSON、带 `items` 的 JSON，或包含这些文件的目录）。信息与目录对不上的结果会被跳过并告警；若误传了 `--output` 完整报告，或同版本结果互相冲突，构建会失败。

@@ -46,6 +46,7 @@ from app.config import (
 )
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.ids import ITEM_ID_HINT, is_valid_item_id
+from app.json_utils import strict_json_loads
 from app.manifest import (
     ManifestValidationError,
     normalize_storage_type,
@@ -145,8 +146,8 @@ def _read_raw_json(path: Path, label: str) -> tuple[bytes, Any]:
     except OSError as exc:
         raise PanelBuildError(f"读取 {label} 失败 ({path}): {exc}") from exc
     try:
-        parsed = json.loads(raw_bytes.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = strict_json_loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
         raise PanelBuildError(f"解析 {label} 失败 ({path}): {exc}") from exc
     return raw_bytes, parsed
 
@@ -1094,8 +1095,8 @@ def verify_panel_output(
         raise PanelBuildError("index.html 缺少预期的静态资源引用 (./assets/panel.css / ./assets/panel.js)")
 
     try:
-        panel_config = json.loads(raw_files["panel-config.json"].decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        panel_config = strict_json_loads(raw_files["panel-config.json"].decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
         raise PanelBuildError(f"解析 panel-config.json 失败: {exc}") from exc
     if not isinstance(panel_config, dict) or panel_config.get("schema_version") != 1:
         raise PanelBuildError("panel-config.json 的 schema_version 无效")
@@ -1158,11 +1159,11 @@ def verify_panel_output(
         raise PanelBuildError("panel data/revocations.json 与同批次签名目标字节不一致")
 
     try:
-        catalog_doc = json.loads(catalog_bytes.decode("utf-8-sig"))
-        revocations_doc = json.loads(revocations_bytes.decode("utf-8-sig"))
-        verifications_doc = json.loads(raw_files["data/verifications.json"].decode("utf-8-sig"))
-        panel_meta_doc = json.loads(raw_files["data/panel-meta.json"].decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        catalog_doc = strict_json_loads(catalog_bytes.decode("utf-8-sig"))
+        revocations_doc = strict_json_loads(revocations_bytes.decode("utf-8-sig"))
+        verifications_doc = strict_json_loads(raw_files["data/verifications.json"].decode("utf-8-sig"))
+        panel_meta_doc = strict_json_loads(raw_files["data/panel-meta.json"].decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
         raise PanelBuildError(f"解析静态面板数据 JSON 失败: {exc}") from exc
 
     cat_stats = validate_signed_catalog(catalog_doc)

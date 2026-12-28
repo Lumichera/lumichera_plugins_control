@@ -2,9 +2,11 @@
 
 2026 年 12 月 28 日，复审基于提交 `b6bdad1` 和当前工作区的未提交修改。[上轮报告](./project-review-eighth-pass.md)中的三项问题均已修复。本轮复现了两项中优先级问题，均会影响自动化验包报告。建议优先处理会清空已有报告的 Unicode 编码错误。
 
+**修复状态：**两项问题均已修复，报告文件使用临时文件替换，并已增加回归测试；下文保留修复前的复现结果。
+
 ## 1. 中优先级 · 未配对的 Unicode 代理码位会导致发布报告变成空文件
 
-[清单解析](../app/manifest.py#L1581)接受 JSON 中的转义序列 `\ud800` 和 `\udfff`。它们单独出现时无法编码为 UTF-8。[清单字段检查](../app/manifest.py#L1431)允许这些字符进入 `description`，[发布报告](../app/verifier.py#L714)直接使用该字段。[JSON 序列化](../app/cli.py#L52)设置了 `ensure_ascii=False`，因此[写入报告](../app/cli.py#L129)时会触发 `UnicodeEncodeError`。此时目标文件已经打开并清空。
+[清单解析](../app/manifest.py#L1581)接受 JSON 中的转义序列 `\ud800` 和 `\udfff`。它们单独出现时无法编码为 UTF-8。[清单字段检查](../app/manifest.py#L1431)允许这些字符进入 `description`，[发布报告](../app/verifier.py#L713)直接使用该字段。[JSON 序列化](../app/cli.py#L52)设置了 `ensure_ascii=False`，因此[写入报告](../app/cli.py#L129)时会触发 `UnicodeEncodeError`。此时目标文件已经打开并清空。
 
 使用[有效的 Storage 发布样本](../tests/test_storage_alignment.py#L760)，仅替换清单顶层 `description` 的值。每次重新打包，执行 `python -m app inspect <包路径> --os windows --json`，再按[发布测试参数](../tests/test_storage_alignment.py#L847)执行带 `--output` 的 `verify-release`。下表列出实际写入 JSON 的字符串字面量。
 

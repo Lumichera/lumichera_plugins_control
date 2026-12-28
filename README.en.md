@@ -162,7 +162,7 @@ python -m app hash .\release\example-plugin-1.0.0-linux-amd64.zip --json
   - At most **10,000** archive entries; `manifest.json` must be **256 KiB or less**.
   - Rejects unsafe paths, symlinks, and duplicate paths (or file/directory collisions) after normalization; checks ZIP file headers, actual uncompressed size, and CRC checksums for files and explicit directories; directory entries must be empty. All targets reject NUL bytes in original paths; Windows, `any`, and unspecified targets also reject path segments ending in a dot or space or containing control characters U+0001–U+001F or `: < > | " ? *`.
 - **Manifest file (`manifest.json`)**:
-  - Must be UTF-8 encoded strict JSON, with no duplicate object keys or nonstandard constants such as `NaN` and `Infinity`. Placing it at the **ZIP root** is strongly recommended (a single top-level wrapper folder is tolerated by `inspect`, but official Registry auto-discovery requires the root and `verify-release` warns about wrappers).
+  - Must be UTF-8 encoded strict JSON, with no unpaired Unicode surrogates, duplicate object keys, or nonstandard constants such as `NaN` and `Infinity`. Placing it at the **ZIP root** is strongly recommended (a single top-level wrapper folder is tolerated by `inspect`, but official Registry auto-discovery requires the root and `verify-release` warns about wrappers).
   - `schema_version` must be integer `1`, `kind` must be `"expand"`, `protocol_version` must be `"1"`, and `name` must be at most **32 bytes** in UTF-8.
   - **Plugin type and execution mode must match**:
     - `Storage`: must use `managed` (managed by the Lumichera service), declare `storage_type`, `storage_protocol_version: "1"`, `transport` as `grpc/1/mtls`, and `compatibility.min_service_version >= 1.5.0` (release manifest must match); `runtime.args` must include `--bootstrap-stdin` and `${PORT}`; `auto_start` must not be `false`; `health.path` must be omitted or empty; `config_schema` is required and strictly validated.
@@ -184,7 +184,7 @@ Before publishing a release, download `release-assets.json` and the listed ZIP f
 
 ### 1. Prepare `release-assets.json`
 
-This file lists each ZIP in the release, its target OS/architecture, and the compatible Lumichera service version range.
+This file lists each ZIP in the release, its target OS/architecture, and the compatible Lumichera service version range. The release manifest and optional asset identities file must be strict JSON without duplicate keys, unpaired Unicode surrogates, or nonstandard numeric constants.
 
 ```json
 {
@@ -269,6 +269,7 @@ python -m app preview-panel --dir .\dist --port 8080
 
 ### Input Options
 
+- Panel JSON files must be strict JSON without duplicate keys, nonstandard constants, or unpaired Unicode surrogates. Signed catalog and revocation files are still copied verbatim.
 - `catalog.json` (`format`: `lumichera-registry-catalog/1`) must list at least one plugin. Each version declares `mode`, `channel` (stable/prerelease), commit SHA, release ID, and artifacts (`null` or `""` for unbounded service version limits).
 - `revocations.json` (`format`: `lumichera-registry-revocations/1`) contains `rules` (revoke by plugin, version range, or file SHA-256) and `releases` (lifted rule IDs). Both files use integer `schema_version: 1` and independent positive integer `revision` numbers.
 - `--verifications`: Reads public verification results from `verify-release --public-output` (single JSON, JSON array, `{ "items": [...] }`, or a directory scanned recursively). Unmatched entries are skipped with a warning; passing a full `--output` report or conflicting results for the same version fails the build.

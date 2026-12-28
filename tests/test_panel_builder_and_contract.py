@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
@@ -148,6 +149,63 @@ def _sample_public_verification(
 
 
 class PanelBuilderAndContractTest(unittest.TestCase):
+    def test_build_rejects_invalid_json_with_structured_errors(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            cat, rev = base / "cat.json", base / "rev.json"
+            original_cat = json.dumps(_sample_catalog(1))
+            original_rev = json.dumps(_sample_revocations(1))
+            cases = []
+            for target, raw in ((cat, original_cat), (rev, original_rev)):
+                for token in ("NaN", "Infinity"):
+                    cases.append((target, raw[:-1] + ', "extra": ' + token + '}'))
+                cases.append((target, raw.replace('"revision": 1', '"revision": 99, "revision": 1', 1)))
+                cases.append((target, raw[:-1] + r', "extra": "\ud800"}'))
+            cases.append((cat, "[" * 4000 + "0" + "]" * 4000))
+            limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+            if limit:
+                cases.append((cat, '{"revision": ' + "1" * (limit + 1) + '}'))
+            for target, bad in cases:
+                with self.subTest(target=target.name, payload=bad[:50]):
+                    cat.write_text(original_cat, encoding="utf-8")
+                    rev.write_text(original_rev, encoding="utf-8")
+                    target.write_text(bad, encoding="utf-8")
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        status = main(["build-panel", "--catalog", str(cat), "--revocations", str(rev),
+                                       "--output-dir", str(base / "site")])
+                    self.assertEqual(status, 1, output.getvalue())
+                    result = json.loads(output.getvalue())
+                    self.assertFalse(result["ok"])
+                    self.assertIn(target.name, result["error"])
+
+    def test_verify_rejects_invalid_json_even_with_matching_digests(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            cat, rev, site = base / "cat.json", base / "rev.json", base / "site"
+            cat.write_text(json.dumps(_sample_catalog(1)), encoding="utf-8")
+            rev.write_text(json.dumps(_sample_revocations(1)), encoding="utf-8")
+            for key, rel in (("catalog", "data/catalog.json"), ("revocations", "data/revocations.json"),
+                             ("verifications", "data/verifications.json"), ("panel_meta", "data/panel-meta.json"),
+                             (None, "panel-config.json")):
+                with self.subTest(file=rel):
+                    build_panel(catalog_path=cat, revocations_path=rev, output_dir=site)
+                    path = site / rel
+                    raw = path.read_bytes().rstrip()
+                    bad = raw[:-1] + b', "extra": NaN}'
+                    path.write_bytes(bad)
+                    if key is not None:
+                        config_path = site / "panel-config.json"
+                        config = json.loads(config_path.read_text(encoding="utf-8"))
+                        entry = config["integrity"][key]
+                        entry["size"] = len(bad)
+                        entry["sha256"] = hashlib.sha256(bad).hexdigest()
+                        if "sha512" in entry:
+                            entry["sha512"] = hashlib.sha512(bad).hexdigest()
+                        config_path.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaises(PanelBuildError):
+                        verify_panel_output(site)
+
     def test_build_two_snapshots_preserves_raw_bytes_and_handles_revocation_scopes(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -41,6 +40,7 @@ from app.config import (
 )
 from app.icons import IconValidationError, validate_registry_png_icon
 from app.ids import ITEM_ID_HINT, is_valid_item_id
+from app.json_utils import strict_json_loads
 from app.manifest import (
     ManifestValidationError,
     inspect_expand_zip,
@@ -402,12 +402,12 @@ def verify_release(
         _add_error("RELEASE_ASSETS_MISSING", f"未找到 release-assets.json: {release_assets_path.name}", field_name="release_assets")
     else:
         try:
-            raw_assets = json.loads(release_assets_path.read_text(encoding="utf-8-sig"))
+            raw_assets = strict_json_loads(release_assets_path.read_text(encoding="utf-8-sig"))
             declared_artifacts = parse_release_assets(raw_assets)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            _add_error("RELEASE_ASSETS_PARSE_ERROR", f"读取或解析 release-assets.json 失败: {exc}", field_name="release_assets")
         except ReleaseAssetsError as exc:
             _add_error("RELEASE_ASSETS_INVALID", str(exc), field_name="release_assets")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            _add_error("RELEASE_ASSETS_PARSE_ERROR", f"读取或解析 release-assets.json 失败: {exc}", field_name="release_assets")
 
     # 扫描附件目录（使用精确大小写文件名映射，兼容 Windows/macOS 大小写不敏感文件系统）
     dir_entries: dict[str, Path] = {}

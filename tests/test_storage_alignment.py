@@ -11,9 +11,10 @@ import unittest
 import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from app.artifacts import ArtifactValidationError, validate_artifact_consistency
-from app.cli import main
+from app.cli import _write_json_report, main
 from app.config import INSPECTION_RULE_VERSION
 from app.manifest import (
     ManifestValidationError,
@@ -879,6 +880,120 @@ class StorageReleaseTest(unittest.TestCase):
                         self.assertEqual(status, 0 if index == 0 else 1, output.getvalue())
                         self.assertEqual(json.loads(output.getvalue())["ok"], index == 0)
                     self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["ok"], index == 0)
+
+    def test_external_json_errors_replace_stale_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            assets_path, _ = self._write_release(base)
+            assets = assets_path.read_text(encoding="utf-8")
+            filename = '"file": "acme_storage-1.0.0-windows-amd64.zip"'
+            deep = "[" * 4000 + "0" + "]" * 4000
+            cases = [
+                ("assets", assets, True),
+                ("identity", "{}", True),
+                ("assets", "{", False), ("identity", "{", False),
+                ("assets", deep, False), ("identity", deep, False),
+                ("assets", assets.replace(filename, r'"file": "a\ud800.zip"', 1), False),
+                ("assets", assets.replace('"artifacts":', '"artifacts": [], "artifacts":', 1), False),
+                ("assets", assets[:-1] + ', "artifacts": []}', False),
+                ("assets", assets.replace(filename, filename + ', "file": "other.zip"', 1), False),
+                ("identity", '{"assets": [], "assets": []}', False),
+                ("identity", '{"pkg.zip": {"id": 1, "id": 2}}', False),
+                ("identity", r'{"\ud800": {}}', False),
+            ]
+            limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+            if limit:
+                integer = "1" * (limit + 1)
+                cases.extend((("assets", '{"schema_version": ' + integer + ', "artifacts": []}', False),
+                              ("identity", '{"pkg.zip": {"id": ' + integer + '}}', False)))
+            for index, (kind, payload, valid) in enumerate(cases):
+                with self.subTest(case=index, kind=kind):
+                    assets_path.write_text(assets if kind == "identity" else payload, encoding="utf-8")
+                    identity_path = base / "identities.json"
+                    if kind == "identity":
+                        identity_path.write_text(payload, encoding="utf-8")
+                    full, public = base / "full.json", base / "public.json"
+                    for path in (full, public):
+                        path.write_text('{"ok": true, "previous": true}', encoding="utf-8")
+                    command = ["verify-release", "--plugin-id", "acme_storage", "--release-assets", str(assets_path),
+                               "--tag", "v1.0.0", "--no-prerelease", "--output", str(full), "--public-output", str(public)]
+                    if kind == "identity":
+                        command.extend(["--asset-identities", str(identity_path)])
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        status = main(command)
+                    self.assertEqual(status, 0 if valid else 1, output.getvalue())
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(result["ok"], valid)
+                    for path in (full, public):
+                        saved = json.loads(path.read_text(encoding="utf-8"))
+                        self.assertEqual(saved["ok"], valid)
+                        self.assertNotIn("previous", saved)
+                    if not valid:
+                        expected = "RELEASE_ASSETS_PARSE_ERROR" if kind == "assets" else "ASSET_IDENTITIES_INVALID"
+                        self.assertTrue(any(error["code"] == expected for error in result["errors"]))
+                        full.unlink()
+                        public.unlink()
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 1, output.getvalue())
+                        self.assertFalse(json.loads(output.getvalue())["ok"])
+                        for path in (full, public):
+                            self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["ok"])
+
+    def test_report_write_failure_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            report = directory / "report.json"
+            report.write_text("previous report", encoding="utf-8")
+            with self.assertRaises(UnicodeEncodeError):
+                _write_json_report(report, {"value": "\ud800"})
+            self.assertEqual(report.read_text(encoding="utf-8"), "previous report")
+            with mock.patch("app.cli.os.replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    _write_json_report(report, {"ok": True})
+            self.assertEqual(report.read_text(encoding="utf-8"), "previous report")
+            self.assertEqual(list(directory.iterdir()), [report])
+
+    def test_manifest_unicode_scalars_and_deep_json_reports(self):
+        manifest = _valid_storage_manifest()
+        original = json.dumps(manifest)
+        description = json.dumps(manifest["description"])
+        cases = [
+            ("text", "manifest.json", original.replace(description, '"abc"', 1), True),
+            ("pair", "manifest.json", original.replace(description, r'"\ud83d\ude00"', 1), True),
+            ("high", "manifest.json", original.replace(description, r'"\ud800"', 1), False),
+            ("low", "manifest.json", original.replace(description, r'"\udfff"', 1), False),
+            ("name", "manifest.json", original.replace(json.dumps(manifest["name"]), r'"\ud800"', 1), False),
+            ("key", "manifest.json", original[:-1] + r', "\ud800": 1}', False),
+            ("nested", "manifest.json", original[:-1] + r', "extra": ["\udfff"]}', False),
+            ("config-key", "config.schema.json", json.dumps(_valid_schema())[:-1] + r', "\ud800": 1}', False),
+            ("deep-manifest", "manifest.json", original.replace(description, "[" * 4000 + "0" + "]" * 4000, 1), False),
+            ("deep-config", "config.schema.json", "[" * 4000 + "0" + "]" * 4000, False),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for label, filename, content, accepted in cases:
+                with self.subTest(case=label):
+                    assets_path, package = self._write_release(base)
+                    stream = io.BytesIO()
+                    with zipfile.ZipFile(package) as source, zipfile.ZipFile(stream, "w") as target:
+                        for info in source.infolist():
+                            target.writestr(info, content.encode("utf-8") if info.filename == filename else source.read(info))
+                    package.write_bytes(stream.getvalue())
+                    report = base / f"unicode-{label}.json"
+                    report.write_text("previous report", encoding="utf-8")
+                    commands = (["inspect", str(package), "--os", "windows", "--json"],
+                                ["verify-release", "--plugin-id", "acme_storage", "--release-assets", str(assets_path),
+                                 "--tag", "v1.0.0", "--no-prerelease", "--output", str(report)])
+                    for command in commands:
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            status = main(command)
+                        self.assertEqual(status, 0 if accepted else 1, output.getvalue())
+                        self.assertEqual(json.loads(output.getvalue())["ok"], accepted)
+                    self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["ok"], accepted)
 
     def test_invalid_utf8_filename_returns_json_reports(self):
         with tempfile.TemporaryDirectory() as root:

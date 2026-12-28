@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import stat
@@ -30,6 +29,8 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO
+
+from app.json_utils import strict_json_loads
 
 from app.config import (
     EXPAND_ARCHIVE_MAX_FILES,
@@ -319,28 +320,6 @@ def _normalize_rel_path(raw: str, *, allow_dot: bool, field_name: str = "路径"
             return "."
         raise ManifestValidationError(f"{field_name}无效: {raw}")
     return "/".join(cleaned)
-
-
-def _strict_json_loads(text: str, label: str) -> Any:
-    def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in out:
-                raise ValueError(f"JSON 对象键重复: {key!r}")
-            out[key] = value
-        return out
-
-    def _reject_constant(token: str) -> Any:
-        raise ValueError(f"JSON 禁止常量 {token}")
-
-    try:
-        return json.loads(
-            text,
-            object_pairs_hook=_no_duplicates,
-            parse_constant=_reject_constant,
-        )
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"JSON 格式错误: {exc.msg}（第 {exc.lineno} 行）") from exc
 
 
 def _schema_fail(path: str, message: str) -> None:
@@ -932,7 +911,7 @@ def validate_config_schema_bytes(
     if "\r" in text:
         _schema_fail(path, "必须统一使用 LF 换行（禁止 CR）")
     try:
-        doc = _strict_json_loads(text, path)
+        doc = strict_json_loads(text)
     except ValueError as exc:
         _schema_fail(path, f"不是严格 JSON: {exc}")
     _validate_config_schema_document(
@@ -1583,7 +1562,7 @@ def parse_manifest_json(text: str) -> dict[str, Any]:
     if not text or not text.strip():
         raise ManifestValidationError("manifest JSON 不能为空")
     try:
-        data = _strict_json_loads(text, "manifest")
+        data = strict_json_loads(text)
     except ValueError as exc:
         raise ManifestValidationError(f"manifest {exc}") from exc
     return validate_manifest(data)

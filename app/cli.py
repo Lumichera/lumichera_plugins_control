@@ -8,7 +8,9 @@ import functools
 import hashlib
 import http.server
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -22,6 +24,7 @@ from app.config import (
     OFFICIAL_TUF_ROOT_PATH,
 )
 from app.icons import IconValidationError, validate_registry_png_icon
+from app.json_utils import strict_json_loads
 from app.manifest import ManifestValidationError, inspect_expand_zip
 from app.panel_builder import PanelBuildError, build_panel, verify_panel_output
 from app.registry_sync import (
@@ -34,7 +37,6 @@ from app.registry_sync import (
     synced_preview_snapshot,
 )
 from app.verifier import (
-    ReleaseAssetsError,
     ReleaseContext,
     parse_asset_identities,
     sanitize_public_verification_report,
@@ -53,14 +55,28 @@ def _dump_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+def _write_json_report(path: Path, report: Any) -> None:
+    payload = (_dump_json(report) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+            temp_path = Path(stream.name)
+            stream.write(payload)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
 def _cmd_verify_release(args: argparse.Namespace) -> int:
     identities: dict[str, dict[str, Any]] | None = None
     if args.asset_identities:
         meta_path = Path(args.asset_identities)
         try:
-            raw_meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+            raw_meta = strict_json_loads(meta_path.read_text(encoding="utf-8-sig"))
             identities = parse_asset_identities(raw_meta)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReleaseAssetsError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             err_report = {
                 "schema_version": 1,
                 "rule_version": INSPECTION_RULE_VERSION,
@@ -80,16 +96,9 @@ def _cmd_verify_release(args: argparse.Namespace) -> int:
                 "artifacts": [],
             }
             if args.output:
-                out_path = Path(args.output)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(_dump_json(err_report) + "\n", encoding="utf-8")
+                _write_json_report(Path(args.output), err_report)
             if args.public_output:
-                pub_path = Path(args.public_output)
-                pub_path.parent.mkdir(parents=True, exist_ok=True)
-                pub_path.write_text(
-                    _dump_json(sanitize_public_verification_report(err_report)) + "\n",
-                    encoding="utf-8",
-                )
+                _write_json_report(Path(args.public_output), sanitize_public_verification_report(err_report))
             if not args.quiet:
                 print(_dump_json(err_report))
             return 1
@@ -124,15 +133,11 @@ def _cmd_verify_release(args: argparse.Namespace) -> int:
     )
 
     if args.output:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(_dump_json(report) + "\n", encoding="utf-8")
+        _write_json_report(Path(args.output), report)
 
     if args.public_output:
-        pub_path = Path(args.public_output)
-        pub_path.parent.mkdir(parents=True, exist_ok=True)
         pub_report = sanitize_public_verification_report(report)
-        pub_path.write_text(_dump_json(pub_report) + "\n", encoding="utf-8")
+        _write_json_report(Path(args.public_output), pub_report)
 
     if not args.quiet:
         print(_dump_json(report))
