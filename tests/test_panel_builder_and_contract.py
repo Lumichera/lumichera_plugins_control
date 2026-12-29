@@ -1,16 +1,28 @@
+import functools
 import hashlib
+import http.server
 import io
 import json
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
+import urllib.request
 import zlib
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from app.cli import main
-from app.panel_builder import PanelBuildError, build_panel, verify_panel_output
+from app.cli import _NoCacheStaticHandler, main
+from app.panel_builder import (
+    PanelBuildError,
+    build_panel,
+    validate_signed_revocations,
+    verify_panel_output,
+)
 
 
 def _make_png(width: int = 16, height: int = 16) -> bytes:
@@ -148,6 +160,35 @@ def _sample_public_verification(
     }
 
 
+class RevocationHostParityTest(unittest.TestCase):
+    def test_rules_the_host_rejects_are_rejected(self):
+        rule = {"id": "r1", "plugin_id": "p", "scope": "version",
+                "version_range": ">=1.0.0,<1.0.3", "reason": "x"}
+        plugin = {"id": "r1", "plugin_id": "p", "scope": "plugin", "reason": "x"}
+        digest = {"id": "r1", "plugin_id": "p", "scope": "sha256",
+                  "sha256": "a" * 64, "reason": "x"}
+
+        def validate(item):
+            return validate_signed_revocations({
+                "format": "lumichera-registry-revocations/1", "schema_version": 1,
+                "revision": 1, "rules": [item], "releases": []})
+
+        for good in (rule, plugin, digest):
+            validate(good)
+        for bad in (
+            dict(rule, version_range=">=1.0.0, <1.0.3"),
+            dict(rule, version_range=">= 1.0.0"),
+            dict(rule, version_range="99999999999999999999.0.0"),
+            dict(rule, sha256=""),
+            dict(rule, note="n"),
+            dict(plugin, version_range=""),
+            dict(plugin, sha256=None),
+            dict(digest, version_range=""),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(PanelBuildError):
+                validate(bad)
+
+
 class PanelBuilderAndContractTest(unittest.TestCase):
     def test_verification_counts_stay_in_browser_safe_range(self):
         limit = 9007199254740991
@@ -204,6 +245,327 @@ class PanelBuilderAndContractTest(unittest.TestCase):
                     with self.assertRaises(PanelBuildError) as error:
                         verify_panel_output(site)
                     self.assertIn("重复" if field == "duplicate" else field, str(error.exception))
+
+    def test_verify_checks_verification_signed_identity_against_catalog(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            catalog, revocations, public, site = (base / name for name in ("cat.json", "rev.json", "public.json", "site"))
+            catalog.write_text(json.dumps(_sample_catalog(1)), encoding="utf-8")
+            revocations.write_text(json.dumps(_sample_revocations(1)), encoding="utf-8")
+            public.write_text(json.dumps(_sample_public_verification()), encoding="utf-8")
+
+            built = build_panel(catalog_path=catalog, revocations_path=revocations,
+                                verifications_path=public, output_dir=site)
+            self.assertEqual(built["verification_count"], 1)
+            verify_panel_output(site)
+
+            cases = (
+                ("release_id", lambda item: item["release"].__setitem__("release_id", 464333271),
+                 ("example-plugin", "1.0.0", "release.release_id")),
+                ("commit_sha", lambda item: item["release"].__setitem__("commit_sha", "a" * 40),
+                 ("example-plugin", "1.0.0", "release.commit_sha")),
+                ("artifact_sha256", lambda item: item["artifacts"][0].__setitem__("sha256", "b" * 64),
+                 ("example-plugin", "1.0.0", "sha256")),
+                ("mode", lambda item: item.__setitem__("mode", "external"),
+                 ("example-plugin", "1.0.0", "mode")),
+                ("missing_version", lambda item: item.__setitem__("version", "2.0.0"),
+                 ("example-plugin", "2.0.0")),
+                ("missing_plugin", lambda item: item.__setitem__("plugin_id", "other-plugin"),
+                 ("other-plugin", "1.0.0")),
+            )
+            for name, mutate, expected_tokens in cases:
+                with self.subTest(case=name):
+                    build_panel(catalog_path=catalog, revocations_path=revocations,
+                                verifications_path=public, output_dir=site)
+                    ver_path = site / "data" / "verifications.json"
+                    data = json.loads(ver_path.read_text(encoding="utf-8"))
+                    mutate(data["items"][0])
+                    raw = json.dumps(data).encode("utf-8")
+                    ver_path.write_bytes(raw)
+                    config_path = site / "panel-config.json"
+                    config = json.loads(config_path.read_text(encoding="utf-8"))
+                    config["integrity"]["verifications"].update(
+                        size=len(raw), sha256=hashlib.sha256(raw).hexdigest()
+                    )
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaises(PanelBuildError) as error:
+                        verify_panel_output(site)
+                    message = str(error.exception)
+                    for token in expected_tokens:
+                        self.assertIn(token, message)
+
+    def test_verify_checks_icon_against_catalog_and_verification_declarations(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            png1 = _make_png(16, 16)
+            png2 = _make_png(32, 16)
+            sha1 = hashlib.sha256(png1).hexdigest()
+            sha2 = hashlib.sha256(png2).hexdigest()
+            icons_dir = base / "icons"
+            icons_dir.mkdir()
+            (icons_dir / f"{sha1}.png").write_bytes(png1)
+            (icons_dir / f"{sha2}.png").write_bytes(png2)
+
+            rev_path = base / "rev.json"
+            rev_bytes = json.dumps(_sample_revocations(1), ensure_ascii=False).encode("utf-8")
+            rev_path.write_bytes(rev_bytes)
+
+            def _update_meta_icon(site_dir: Path, icon_entry: dict | None) -> None:
+                meta_path = site_dir / "data" / "panel-meta.json"
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta["plugins"]["example-plugin"]["icon"] = icon_entry
+                raw_meta = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+                meta_path.write_bytes(raw_meta)
+                cfg_path = site_dir / "panel-config.json"
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg["integrity"]["panel_meta"].update(
+                    size=len(raw_meta), sha256=hashlib.sha256(raw_meta).hexdigest()
+                )
+                cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+            png2_meta = {
+                "path": f"icons/{sha2}.png",
+                "sha256": sha2,
+                "size_bytes": len(png2),
+                "width": 32,
+                "height": 16,
+                "eligible": True,
+            }
+
+            # 1. 目录声明图标：原图与占位图通过，换图（改路径或覆写同路径字节）均拒绝
+            cat_declared_path = base / "cat_declared.json"
+            cat_declared_bytes = json.dumps(
+                _sample_catalog(1, icon_meta={"path": f"icons/{sha1}.png", "sha256": sha1}),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            cat_declared_path.write_bytes(cat_declared_bytes)
+            site_cat = base / "site_cat"
+            build_panel(
+                catalog_path=cat_declared_path,
+                revocations_path=rev_path,
+                icons_dir=icons_dir,
+                output_dir=site_cat,
+            )
+            verify_panel_output(
+                site_cat,
+                expected_catalog_bytes=cat_declared_bytes,
+                expected_revocations_bytes=rev_bytes,
+            )
+
+            # 替换为另一张合规 PNG 并同步更新 panel-meta.json 与 panel-config.json
+            (site_cat / "icons" / f"{sha2}.png").write_bytes(png2)
+            _update_meta_icon(site_cat, png2_meta)
+            with self.assertRaises(PanelBuildError) as path_err:
+                verify_panel_output(
+                    site_cat,
+                    expected_catalog_bytes=cat_declared_bytes,
+                    expected_revocations_bytes=rev_bytes,
+                )
+            self.assertIn("example-plugin", str(path_err.exception))
+            self.assertIn("路径", str(path_err.exception))
+
+            # 同路径覆写为另一张 PNG 字节并更新元数据中的摘要/尺寸
+            (site_cat / "icons" / f"{sha1}.png").write_bytes(png2)
+            _update_meta_icon(site_cat, dict(png2_meta, path=f"icons/{sha1}.png"))
+            with self.assertRaises(PanelBuildError) as sha_err:
+                verify_panel_output(
+                    site_cat,
+                    expected_catalog_bytes=cat_declared_bytes,
+                    expected_revocations_bytes=rev_bytes,
+                )
+            self.assertIn("example-plugin", str(sha_err.exception))
+            self.assertIn("SHA-256", str(sha_err.exception))
+
+            # 回退为占位图（icon: null）仍应通过
+            _update_meta_icon(site_cat, None)
+            verify_panel_output(
+                site_cat,
+                expected_catalog_bytes=cat_declared_bytes,
+                expected_revocations_bytes=rev_bytes,
+            )
+
+            # 2. 公开摘要提供图标：原图通过，互换为另一张合规 PNG 拒绝
+            cat_plain_path = base / "cat_plain.json"
+            cat_plain_bytes = json.dumps(_sample_catalog(1), ensure_ascii=False).encode("utf-8")
+            cat_plain_path.write_bytes(cat_plain_bytes)
+            ver_icon = _sample_public_verification()
+            ver_icon["icon"] = {
+                "present": True,
+                "eligible": True,
+                "ext": ".png",
+                "sha256": sha1,
+                "size_bytes": len(png1),
+                "width": 16,
+                "height": 16,
+                "target_path": f"icons/{sha1}.png",
+            }
+            ver_path = base / "ver_icon.json"
+            ver_path.write_text(json.dumps(ver_icon, ensure_ascii=False), encoding="utf-8")
+            site_ver = base / "site_ver"
+            built_ver = build_panel(
+                catalog_path=cat_plain_path,
+                revocations_path=rev_path,
+                verifications_path=ver_path,
+                icons_dir=icons_dir,
+                output_dir=site_ver,
+            )
+            self.assertEqual(built_ver["copied_icons"], [f"icons/{sha1}.png"])
+            verify_panel_output(site_ver)
+
+            (site_ver / "icons" / f"{sha2}.png").write_bytes(png2)
+            _update_meta_icon(site_ver, png2_meta)
+            with self.assertRaises(PanelBuildError) as ver_path_err:
+                verify_panel_output(site_ver)
+            self.assertIn("example-plugin", str(ver_path_err.exception))
+
+            (site_ver / "icons" / f"{sha1}.png").write_bytes(png2)
+            _update_meta_icon(site_ver, dict(png2_meta, path=f"icons/{sha1}.png"))
+            with self.assertRaises(PanelBuildError) as ver_sha_err:
+                verify_panel_output(site_ver)
+            self.assertIn("SHA-256", str(ver_sha_err.exception))
+
+            # 3. 占位图场景：无图标声明时占位图通过，强行注入合规 PNG 拒绝
+            site_placeholder = base / "site_placeholder"
+            built_placeholder = build_panel(
+                catalog_path=cat_plain_path,
+                revocations_path=rev_path,
+                output_dir=site_placeholder,
+            )
+            self.assertEqual(built_placeholder["fallback_placeholder_plugins"], ["example-plugin"])
+            verify_panel_output(site_placeholder)
+
+            (site_placeholder / "icons").mkdir(exist_ok=True)
+            (site_placeholder / "icons" / f"{sha2}.png").write_bytes(png2)
+            _update_meta_icon(site_placeholder, png2_meta)
+            with self.assertRaises(PanelBuildError) as undeclared_err:
+                verify_panel_output(site_placeholder)
+            self.assertIn("example-plugin", str(undeclared_err.exception))
+
+    def test_frontend_icon_url_encoding_and_preview_fetch(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+
+        class _SilentNoCacheHandler(_NoCacheStaticHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+        node_script = r'''
+const fs = require("fs");
+const vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("  function getPluginMeta(");
+const end = source.indexOf("  function renderIcon(", start);
+if (start < 0 || end < 0) throw new Error("safeResolvedIconUrl missing");
+const cases = JSON.parse(process.argv[2]);
+const results = cases.map(({ config, panelMeta, pluginId }) => {
+  const ctx = { state: { config, panelMeta } };
+  vm.runInNewContext(source.slice(start, end) + "\nglobalThis.resolved = safeResolvedIconUrl(" + JSON.stringify(pluginId) + ");", ctx);
+  return ctx.resolved;
+});
+console.log(JSON.stringify(results));
+'''
+
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            png_bytes = _make_png(24, 24)
+            png_sha = hashlib.sha256(png_bytes).hexdigest()
+            rev_path = base / "rev.json"
+            rev_path.write_text(json.dumps(_sample_revocations(1), ensure_ascii=False), encoding="utf-8")
+
+            cases = (
+                ("logo.png", "./icons/logo.png"),
+                ("logo#blue.png", "./icons/logo%23blue.png"),
+                ("logo%20blue.png", "./icons/logo%2520blue.png"),
+                ("logo blue.png", "./icons/logo%20blue.png"),
+                ("logo..blue.png", "./icons/logo..blue.png"),
+                ("team#1/sub%20dir/logo..blue.png", "./icons/team%231/sub%2520dir/logo..blue.png"),
+            )
+
+            for idx, (rel_name, expected_url) in enumerate(cases):
+                with self.subTest(icon=rel_name):
+                    icons_dir = base / f"icons_{idx}"
+                    icon_file = icons_dir / Path(*rel_name.split("/"))
+                    icon_file.parent.mkdir(parents=True, exist_ok=True)
+                    icon_file.write_bytes(png_bytes)
+
+                    cat_path = base / f"cat_{idx}.json"
+                    cat_doc = _sample_catalog(
+                        1,
+                        icon_meta={"path": f"icons/{rel_name}", "sha256": png_sha},
+                    )
+                    cat_path.write_text(json.dumps(cat_doc, ensure_ascii=False), encoding="utf-8")
+
+                    site = base / f"site_{idx}"
+                    built = build_panel(
+                        catalog_path=cat_path,
+                        revocations_path=rev_path,
+                        icons_dir=icons_dir,
+                        output_dir=site,
+                    )
+                    self.assertEqual(built["copied_icons"], [f"icons/{rel_name}"])
+                    verify_panel_output(site)
+
+                    config = json.loads((site / "panel-config.json").read_text(encoding="utf-8"))
+                    panel_meta = json.loads((site / "data" / "panel-meta.json").read_text(encoding="utf-8"))
+                    proc = subprocess.run(
+                        [
+                            node,
+                            "-e",
+                            node_script,
+                            str(site / "assets" / "panel.js"),
+                            json.dumps([{"config": config, "panelMeta": panel_meta, "pluginId": "example-plugin"}]),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    resolved_url = json.loads(proc.stdout)[0]
+                    self.assertEqual(resolved_url, expected_url)
+
+                    handler = functools.partial(_SilentNoCacheHandler, directory=str(site))
+                    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        port = server.server_address[1]
+                        req_url = urllib.parse.urljoin(f"http://127.0.0.1:{port}/", resolved_url)
+                        with urllib.request.urlopen(req_url, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(resp.read(), png_bytes)
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+                        thread.join(timeout=5)
+
+            # 越权、绝对路径、协议前缀及非 PNG 路径仍应被前端拒绝
+            panel_js_path = Path(__file__).resolve().parent.parent / "app" / "panel_assets" / "panel.js"
+            unsafe_paths = (
+                "../secret.png",
+                "icons/../secret.png",
+                "/icons/logo.png",
+                "https://evil.example/logo.png",
+                "icons/logo.svg",
+            )
+            unsafe_payload = [
+                {
+                    "config": {"icons_base_url": "./"},
+                    "panelMeta": {"plugins": {"example-plugin": {"icon": {"eligible": True, "path": bad}}}},
+                    "pluginId": "example-plugin",
+                }
+                for bad in unsafe_paths
+            ]
+            proc = subprocess.run(
+                [node, "-e", node_script, str(panel_js_path), json.dumps(unsafe_payload)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), [""] * len(unsafe_paths))
 
     def test_build_rejects_invalid_json_with_structured_errors(self):
         with tempfile.TemporaryDirectory() as root:

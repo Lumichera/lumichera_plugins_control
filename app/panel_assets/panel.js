@@ -1111,15 +1111,22 @@
     const meta = getPluginMeta(pluginId);
     const icon = meta && meta.icon;
     if (!icon || typeof icon !== "object" || icon.eligible !== true) return "";
-    const rawPath = String(icon.path || "").trim();
-    if (!rawPath || rawPath.includes("..") || rawPath.startsWith("/") || rawPath.includes(":")) {
+    const rawPath = typeof icon.path === "string" ? icon.path.trim().replace(/\\/g, "/") : "";
+    if (!rawPath || rawPath.startsWith("/") || rawPath.includes(":") || rawPath.includes("\0")) {
       return "";
     }
-    if (!rawPath.toLowerCase().endsWith(".png")) {
+    const parts = [];
+    for (const seg of rawPath.split("/")) {
+      if (seg === "..") return "";
+      if (!seg || seg === ".") continue;
+      parts.push(seg);
+    }
+    if (!parts.length || !parts[parts.length - 1].toLowerCase().endsWith(".png")) {
       return "";
     }
+    const encodedPath = parts.map((seg) => encodeURIComponent(seg)).join("/");
     const base = String(state.config.icons_base_url || "./").replace(/\/+$/, "");
-    return `${base}/${rawPath.replace(/^\/+/, "")}`;
+    return `${base}/${encodedPath}`;
   }
 
   function renderIcon(plugin, extraClass = "") {

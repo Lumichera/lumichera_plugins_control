@@ -442,6 +442,9 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
     }
 
 
+_REVOCATION_RULE_KEYS = ("id", "plugin_id", "scope", "version_range", "sha256", "reason")
+
+
 def validate_signed_revocations(raw: Any) -> dict[str, Any]:
     """按签名目标契约严格校验 ``revocations.json``（只读校验，不修改输入对象）。"""
     if not isinstance(raw, dict):
@@ -505,40 +508,34 @@ def validate_signed_revocations(raw: Any) -> dict[str, Any]:
                 f"{r_prefix} ({rule_id}).scope 无效: {scope!r}（仅允许 {', '.join(REVOCATION_SCOPES)}）"
             )
 
-        raw_vrange = rule.get("version_range")
-        if raw_vrange is not None and not isinstance(raw_vrange, str):
-            raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 必须是字符串")
-        vrange = (raw_vrange or "").strip()
-
-        raw_sha = rule.get("sha256")
-        if raw_sha is not None and not isinstance(raw_sha, str):
-            raise PanelBuildError(f"{r_prefix} ({rule_id}).sha256 必须是字符串")
-        sha_val = raw_sha or ""
+        # 与宿主一致：拒绝未知字段；按字段是否出现判断，不适用的字段空值也不行。
+        unknown = sorted(str(key) for key in rule if key not in _REVOCATION_RULE_KEYS)
+        if unknown:
+            raise PanelBuildError(f"{r_prefix} ({rule_id}) 含不支持的字段: {', '.join(unknown)}")
+        for key in ("version_range", "sha256"):
+            if key in rule and (not isinstance(rule[key], str) or not rule[key]):
+                raise PanelBuildError(f"{r_prefix} ({rule_id}).{key} 出现时必须是非空字符串")
 
         if scope == "plugin":
-            if vrange:
+            if "version_range" in rule:
                 raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=plugin 时不得填写 version_range")
-            if sha_val:
+            if "sha256" in rule:
                 raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=plugin 时不得填写 sha256")
         elif scope == "version":
-            if not vrange:
+            if "version_range" not in rule:
                 raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=version 时必须填写 version_range")
-            try:
-                parse_version_range_expr(vrange)
-            except ValueError as exc:
-                raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 无效: {exc}") from exc
-            if sha_val:
+            if "sha256" in rule:
                 raise PanelBuildError(f"{r_prefix} ({rule_id}) scope=version 时不得填写 sha256")
         elif scope == "sha256":
-            if not _SHA256_LOWER_RE.fullmatch(sha_val):
+            if not _SHA256_LOWER_RE.fullmatch(rule.get("sha256", "")):
                 raise PanelBuildError(
                     f"{r_prefix} ({rule_id}) scope=sha256 时必须填写 64 位小写十六进制 sha256"
                 )
-            if vrange:
-                try:
-                    parse_version_range_expr(vrange)
-                except ValueError as exc:
-                    raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 无效: {exc}") from exc
+        if "version_range" in rule:
+            try:
+                parse_version_range_expr(rule["version_range"])
+            except ValueError as exc:
+                raise PanelBuildError(f"{r_prefix} ({rule_id}).version_range 无效: {exc}") from exc
 
         reason = rule.get("reason")
         if not isinstance(reason, str) or not reason.strip():
@@ -589,6 +586,17 @@ def _load_raw_verification_entries(source: Path | None) -> list[tuple[str, dict[
     return entries
 
 
+def _build_catalog_version_index(
+    catalog: dict[str, Any],
+) -> dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]]:
+    catalog_index: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    for plugin in catalog["plugins"]:
+        pid = plugin["plugin_id"]
+        for ver in plugin["versions"]:
+            catalog_index[(pid, ver["version"])] = (plugin, ver)
+    return catalog_index
+
+
 def _correlate_verifications(
     source: Path | None,
     catalog: dict[str, Any],
@@ -602,11 +610,7 @@ def _correlate_verifications(
     if not raw_entries:
         return {}, [], 0
 
-    catalog_index: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
-    for plugin in catalog["plugins"]:
-        pid = plugin["plugin_id"]
-        for ver in plugin["versions"]:
-            catalog_index[(pid, ver["version"])] = (plugin, ver)
+    catalog_index = _build_catalog_version_index(catalog)
 
     dedup: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
     for src_label, item in raw_entries:
@@ -670,8 +674,13 @@ def _check_report_signed_identity(
     for field, signed_value in release_fields.items():
         if rep_release[field] != signed_value:
             return f"release.{field} 与签名目录不一致"
-    if rep["type"] != cat_plugin["type"] or rep["mode"] != cat_ver["mode"] or rep["channel"] != cat_ver["channel"]:
-        return "验包报告的 type、mode 或 channel 与签名目录不一致"
+    for field, signed_value in (
+        ("type", cat_plugin["type"]),
+        ("mode", cat_ver["mode"]),
+        ("channel", cat_ver["channel"]),
+    ):
+        if rep[field] != signed_value:
+            return f"验包报告的 {field} 与签名目录不一致"
 
     for key in ("storage_type", "storage_protocol_version", "media_protocol_version", "transport"):
         rep_val = rep.get(key)
@@ -1178,7 +1187,8 @@ def verify_panel_output(
     ):
         raise PanelBuildError("data/verifications.json 格式或目录修订号无效")
 
-    seen_verifications: set[tuple[str, str]] = set()
+    catalog_index = _build_catalog_version_index(catalog_doc)
+    verified_verifications: dict[tuple[str, str], dict[str, Any]] = {}
     for idx, item in enumerate(verifications_doc["items"]):
         try:
             summary = validate_public_verification_summary(item)
@@ -1192,9 +1202,20 @@ def verify_panel_output(
         except ValueError as exc:
             raise PanelBuildError(f"data/verifications.json 的 items[{idx}].version 无效: {exc}") from exc
         key = (plugin_id, version)
-        if key in seen_verifications:
+        if key in verified_verifications:
             raise PanelBuildError(f"data/verifications.json 包含重复的验包摘要: {plugin_id}@{version}")
-        seen_verifications.add(key)
+        target = catalog_index.get(key)
+        if target is None:
+            raise PanelBuildError(
+                f"data/verifications.json 的验包摘要 {plugin_id}@{version} 在签名目录中不存在"
+            )
+        cat_plugin, cat_ver = target
+        mismatch_reason = _check_report_signed_identity(summary, cat_plugin, cat_ver)
+        if mismatch_reason:
+            raise PanelBuildError(
+                f"data/verifications.json 的验包摘要 {plugin_id}@{version} 未通过签名制品身份核对: {mismatch_reason}"
+            )
+        verified_verifications[key] = summary
 
     if not isinstance(panel_meta_doc, dict) or panel_meta_doc.get("schema_version") != 1:
         raise PanelBuildError("data/panel-meta.json 格式无效")
@@ -1202,22 +1223,54 @@ def verify_panel_output(
     if not isinstance(plugins_meta, dict):
         raise PanelBuildError("data/panel-meta.json 缺少 plugins 映射")
 
+    catalog_plugins_by_id = {plugin["plugin_id"]: plugin for plugin in catalog_doc["plugins"]}
     for pid, meta_entry in plugins_meta.items():
         if not isinstance(meta_entry, dict):
             raise PanelBuildError(f"panel-meta.json 的插件条目 {pid!r} 无效")
         icon_info = meta_entry.get("icon")
         if not isinstance(icon_info, dict) or icon_info.get("eligible") is not True:
             continue
-        rel_icon = _safe_rel_icon_subpath(str(icon_info.get("path") or ""))
+        cat_plugin = catalog_plugins_by_id.get(pid)
+        if cat_plugin is None:
+            raise PanelBuildError(f"panel-meta.json 的插件 {pid} 在签名目录中不存在，不得声明图标")
+        expected_path_str, expected_sha, _ = _extract_icon_candidate(cat_plugin, verified_verifications)
+        expected_rel = _safe_rel_icon_subpath(expected_path_str)
+        if (
+            not expected_path_str
+            or not _SHA256_LOWER_RE.fullmatch(expected_sha)
+            or expected_rel is None
+            or expected_rel.parts[0] != "icons"
+            or len(expected_rel.parts) < 2
+        ):
+            raise PanelBuildError(f"插件 {pid} 在签名目录和已核对公开摘要中未声明有效图标")
+
+        raw_icon_path = icon_info.get("path")
+        rel_icon = _safe_rel_icon_subpath(raw_icon_path if isinstance(raw_icon_path, str) else "")
         if rel_icon is None or rel_icon.parts[0] != "icons" or len(rel_icon.parts) < 2:
-            raise PanelBuildError(f"插件 {pid} 的图标路径无效: {icon_info.get('path')!r}")
+            raise PanelBuildError(f"插件 {pid} 的图标路径无效: {raw_icon_path!r}")
+        if raw_icon_path != expected_rel.as_posix() or rel_icon != expected_rel:
+            raise PanelBuildError(
+                f"插件 {pid} 的图标路径与目录或公开摘要声明不符（实际 {raw_icon_path!r} != 预期 {expected_rel.as_posix()!r}）"
+            )
         icon_bytes = _read_regular_file(panel_dir / rel_icon, rel_icon.as_posix())
         try:
             checked = validate_registry_png_icon(rel_icon.name, icon_bytes)
         except IconValidationError as exc:
             raise PanelBuildError(f"插件 {pid} 的静态图标校验失败: {exc}") from exc
-        if checked["sha256"] != icon_info.get("sha256") or checked["size_bytes"] != icon_info.get("size_bytes"):
-            raise PanelBuildError(f"插件 {pid} 的静态图标摘要或大小与 panel-meta.json 不符")
+        if checked["sha256"] != expected_sha:
+            raise PanelBuildError(
+                f"插件 {pid} 的静态图标 SHA-256 与目录或公开摘要声明不符（实际 {checked['sha256']} != 预期 {expected_sha}）"
+            )
+        if (
+            checked["sha256"] != icon_info.get("sha256")
+            or not _is_strict_int(icon_info.get("size_bytes"))
+            or checked["size_bytes"] != icon_info.get("size_bytes")
+            or not _is_strict_int(icon_info.get("width"))
+            or checked["width"] != icon_info.get("width")
+            or not _is_strict_int(icon_info.get("height"))
+            or checked["height"] != icon_info.get("height")
+        ):
+            raise PanelBuildError(f"插件 {pid} 的静态图标摘要、大小或尺寸与 panel-meta.json 不符")
 
     return {
         "catalog_revision": cat_stats["revision"],

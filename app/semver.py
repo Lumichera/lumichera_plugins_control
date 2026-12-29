@@ -312,23 +312,25 @@ def version_sort_key(version_str: str) -> tuple[int, SemVer]:
 
 
 _RANGE_OPERATORS = (">=", "<=", "==", ">", "<", "=")
+_HOST_INT_MAX = 2**63 - 1  # 宿主用 Go strconv.Atoi 解析版本号数字段
 
 
 def parse_version_range_expr(raw: str) -> tuple[tuple[str, SemVer], ...]:
     """解析撤销规则中的 SemVer 版本范围表达式（如 '>=1.0.0,<1.0.3' 或 '1.2.0'）。
 
     支持以逗号分隔的 AND 比较子句；运算符允许 '>=', '<=', '>', '<', '==', '=' 或省略（精确匹配）。
-    版本操作数遵循严格发布 SemVer（无 v 前缀、无 +build）。
+    版本操作数遵循严格发布 SemVer（无 v 前缀、无 +build）。与宿主一致：
+    表达式不得含任何空白，版本号数字段不得超出 64 位有符号整数。
     """
     if not isinstance(raw, str):
         raise ValueError("version_range 必须是字符串")
-    expr = raw.strip()
-    if not expr:
+    if not raw:
         raise ValueError("version_range 不能为空")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError(f"version_range 不得含空白: {raw!r}")
 
     clauses: list[tuple[str, SemVer]] = []
-    for part in expr.split(","):
-        clause = part.strip()
+    for clause in raw.split(","):
         if not clause:
             raise ValueError(f"version_range 包含空子句: {raw!r}")
         op = "="
@@ -336,11 +338,13 @@ def parse_version_range_expr(raw: str) -> tuple[tuple[str, SemVer], ...]:
         for candidate in _RANGE_OPERATORS:
             if clause.startswith(candidate):
                 op = "=" if candidate == "==" else candidate
-                ver_str = clause[len(candidate) :].strip()
+                ver_str = clause[len(candidate) :]
                 break
         if not ver_str:
             raise ValueError(f"version_range 子句缺少版本号: {clause!r}")
         sv = parse_release_version(ver_str)
+        if max(sv.major, sv.minor, sv.patch) > _HOST_INT_MAX:
+            raise ValueError(f"version_range 版本号数值超出宿主可解析范围: {clause!r}")
         clauses.append((op, sv))
     return tuple(clauses)
 
