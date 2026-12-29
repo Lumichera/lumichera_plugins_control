@@ -35,6 +35,7 @@ from app.config import (
     EXPAND_MODES,
     EXPAND_TYPE_MODES,
     GRPC_MANAGED_EXPAND_TYPES,
+    JS_MAX_SAFE_INTEGER,
     MEDIA_MIN_SERVICE_VERSION,
     MEDIA_PROTOCOL_VERSION,
     PUBLISHABLE_EXPAND_TYPES,
@@ -193,8 +194,8 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
         raise PanelBuildError(f"catalog.json 的 schema_version 必须为整数 {SIGNED_TARGET_SCHEMA_VERSION}")
 
     revision = raw.get("revision")
-    if not _is_strict_int(revision) or revision < 1:
-        raise PanelBuildError("catalog.json 的 revision 必须是正整数 (>= 1)")
+    if not _is_strict_int(revision) or not 1 <= revision <= JS_MAX_SAFE_INTEGER:
+        raise PanelBuildError(f"catalog.json 的 revision 必须是 1 至 {JS_MAX_SAFE_INTEGER} 的整数")
 
     plugins = raw.get("plugins")
     if not isinstance(plugins, list) or not plugins:
@@ -324,8 +325,8 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                 raise PanelBuildError(f"{v_prefix} ({ver_str}).commit_sha 必须是 40 位小写十六进制 SHA-1")
 
             release_id = ver.get("release_id")
-            if not _is_strict_int(release_id) or release_id <= 0:
-                raise PanelBuildError(f"{v_prefix} ({ver_str}).release_id 必须是正整数")
+            if not _is_strict_int(release_id) or not 1 <= release_id <= JS_MAX_SAFE_INTEGER:
+                raise PanelBuildError(f"{v_prefix} ({ver_str}).release_id 必须是 1 至 {JS_MAX_SAFE_INTEGER} 的整数")
 
             artifacts = ver.get("artifacts")
             if not isinstance(artifacts, list) or not artifacts:
@@ -338,8 +339,8 @@ def validate_signed_catalog(raw: Any) -> dict[str, Any]:
                     raise PanelBuildError(f"{a_prefix} 必须是 JSON 对象")
 
                 asset_id = art.get("asset_id")
-                if not _is_strict_int(asset_id) or asset_id <= 0:
-                    raise PanelBuildError(f"{a_prefix}.asset_id 必须是正整数")
+                if not _is_strict_int(asset_id) or not 1 <= asset_id <= JS_MAX_SAFE_INTEGER:
+                    raise PanelBuildError(f"{a_prefix}.asset_id 必须是 1 至 {JS_MAX_SAFE_INTEGER} 的整数")
 
                 filename = _validate_flat_zip_filename(art.get("file"), f"{a_prefix}.file")
                 if filename in seen_files:
@@ -458,8 +459,8 @@ def validate_signed_revocations(raw: Any) -> dict[str, Any]:
         )
 
     revision = raw.get("revision")
-    if not _is_strict_int(revision) or revision < 1:
-        raise PanelBuildError("revocations.json 的 revision 必须是正整数 (>= 1)")
+    if not _is_strict_int(revision) or not 1 <= revision <= JS_MAX_SAFE_INTEGER:
+        raise PanelBuildError(f"revocations.json 的 revision 必须是 1 至 {JS_MAX_SAFE_INTEGER} 的整数")
 
     rules = raw.get("rules")
     if not isinstance(rules, list):
@@ -1176,6 +1177,24 @@ def verify_panel_output(
         or not isinstance(verifications_doc.get("items"), list)
     ):
         raise PanelBuildError("data/verifications.json 格式或目录修订号无效")
+
+    seen_verifications: set[tuple[str, str]] = set()
+    for idx, item in enumerate(verifications_doc["items"]):
+        try:
+            summary = validate_public_verification_summary(item)
+        except ReleaseAssetsError as exc:
+            raise PanelBuildError(f"data/verifications.json 的 items[{idx}] 无效: {exc}") from exc
+        plugin_id, version = summary["plugin_id"], summary["version"]
+        if not is_valid_item_id(plugin_id):
+            raise PanelBuildError(f"data/verifications.json 的 items[{idx}].plugin_id 无效")
+        try:
+            parse_release_version(version)
+        except ValueError as exc:
+            raise PanelBuildError(f"data/verifications.json 的 items[{idx}].version 无效: {exc}") from exc
+        key = (plugin_id, version)
+        if key in seen_verifications:
+            raise PanelBuildError(f"data/verifications.json 包含重复的验包摘要: {plugin_id}@{version}")
+        seen_verifications.add(key)
 
     if not isinstance(panel_meta_doc, dict) or panel_meta_doc.get("schema_version") != 1:
         raise PanelBuildError("data/panel-meta.json 格式无效")

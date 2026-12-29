@@ -34,6 +34,7 @@ from app.config import (
     EXPAND_PACKAGE_MAX_BYTES,
     EXPAND_TYPE_MODES,
     INSPECTION_RULE_VERSION,
+    JS_MAX_SAFE_INTEGER,
     PUBLISHABLE_EXPAND_TYPES,
     RELEASE_ASSETS_SCHEMA_VERSION,
     VERIFICATION_REPORT_SCHEMA_VERSION,
@@ -760,6 +761,12 @@ def _require_non_neg_int(raw: Any, field_name: str) -> int:
     return int(raw)
 
 
+def _require_safe_count(raw: Any, field_name: str) -> int:
+    if not _is_strict_int(raw) or not 0 <= raw <= JS_MAX_SAFE_INTEGER:
+        raise ReleaseAssetsError(f"{field_name} 必须是 0 至 {JS_MAX_SAFE_INTEGER} 的整数")
+    return int(raw)
+
+
 def _optional_bool_or_none(raw: Any, field_name: str) -> bool | None:
     if raw is None:
         return None
@@ -879,8 +886,8 @@ def _build_public_verification_output(raw: dict[str, Any], *, from_public_summar
         )
 
     if from_public_summary:
-        error_count = _require_non_neg_int(raw.get("error_count"), "error_count")
-        warning_count = _require_non_neg_int(raw.get("warning_count"), "warning_count")
+        error_count = _require_safe_count(raw.get("error_count"), "error_count")
+        warning_count = _require_safe_count(raw.get("warning_count"), "warning_count")
     else:
         raw_errors = raw.get("errors")
         raw_warnings = raw.get("warnings")

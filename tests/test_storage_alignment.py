@@ -1291,6 +1291,104 @@ class StorageReleaseTest(unittest.TestCase):
 
 
 class StoragePanelTest(unittest.TestCase):
+    def test_panel_safe_integer_boundaries(self):
+        limit = 9007199254740991
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            catalog_path, revocations_path, site = base / "catalog.json", base / "revocations.json", base / "site"
+            for field in ("catalog.revision", "revocations.revision", "release_id", "asset_id"):
+                for value in (limit, limit + 1, limit + 2):
+                    with self.subTest(field=field, value=value):
+                        catalog, revocations = _storage_catalog(), _revocations()
+                        version = catalog["plugins"][0]["versions"][0]
+                        if field == "catalog.revision":
+                            catalog["revision"] = value
+                        elif field == "revocations.revision":
+                            revocations["revision"] = value
+                        elif field == "release_id":
+                            version["release_id"] = value
+                        else:
+                            version["artifacts"][0]["asset_id"] = value
+                        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+                        revocations_path.write_text(json.dumps(revocations), encoding="utf-8")
+                        if value == limit:
+                            build_panel(catalog_path=catalog_path, revocations_path=revocations_path, output_dir=site)
+                            verify_panel_output(site)
+                        else:
+                            with self.assertRaises(PanelBuildError) as error:
+                                build_panel(catalog_path=catalog_path, revocations_path=revocations_path, output_dir=site)
+                            self.assertIn(field.split(".")[-1], str(error.exception))
+                            self.assertIn(str(limit), str(error.exception))
+
+    def test_panel_verify_rejects_unsafe_integers_with_matching_digests(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            catalog_path, revocations_path, site = base / "catalog.json", base / "revocations.json", base / "site"
+            catalog_path.write_text(json.dumps(_storage_catalog()), encoding="utf-8")
+            revocations_path.write_text(json.dumps(_revocations()), encoding="utf-8")
+            for field in ("catalog.revision", "revocations.revision", "release_id", "asset_id"):
+                with self.subTest(field=field):
+                    build_panel(catalog_path=catalog_path, revocations_path=revocations_path, output_dir=site)
+                    key = "revocations" if field == "revocations.revision" else "catalog"
+                    path = site / "data" / f"{key}.json"
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if field.endswith(".revision"):
+                        data["revision"] = 9007199254740992
+                    elif field == "release_id":
+                        data["plugins"][0]["versions"][0]["release_id"] = 9007199254740992
+                    else:
+                        data["plugins"][0]["versions"][0]["artifacts"][0]["asset_id"] = 9007199254740992
+                    raw = json.dumps(data).encode("utf-8")
+                    path.write_bytes(raw)
+                    config_path = site / "panel-config.json"
+                    config = json.loads(config_path.read_text(encoding="utf-8"))
+                    config["integrity"][key].update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                                                   sha512=hashlib.sha512(raw).hexdigest())
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaises(PanelBuildError) as error:
+                        verify_panel_output(site)
+                    self.assertIn(field.split(".")[-1], str(error.exception))
+
+    def test_browser_rejects_unsafe_revisions_and_ids(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        panel_path = Path(__file__).resolve().parent.parent / "app" / "panel_assets" / "panel.js"
+        catalog = _storage_catalog()
+        catalog["plugins"][0]["versions"][0]["protocol_version"] = "1"
+        script = r'''
+const vm = require("vm"), fs = require("fs");
+globalThis.document = {addEventListener() {}, documentElement: {lang: "", getAttribute() { return null; }, setAttribute() {}}, body: {classList: {toggle() {}}}};
+globalThis.window = {localStorage: {getItem() { return null; }}, matchMedia() { return {matches: false}; }, location: {hash: "#/"}};
+const marker = 'document.addEventListener("DOMContentLoaded", bootstrap);';
+const source = fs.readFileSync(process.argv[1], "utf8");
+if (!source.includes(marker)) throw new Error("panel bootstrap marker missing");
+vm.runInThisContext(source.replace(marker, 'globalThis.panelApi = {normalizePlugin, validateCatalogDocument, validateRevocationsDocument};'));
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const results = [];
+for (const field of ["catalog.revision", "revocations.revision", "release_id", "asset_id"]) {
+  for (const value of [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
+    const catalog = structuredClone(input.catalog), revocations = structuredClone(input.revocations);
+    if (field === "catalog.revision") catalog.revision = value;
+    else if (field === "revocations.revision") revocations.revision = value;
+    else if (field === "release_id") catalog.plugins[0].versions[0].release_id = value;
+    else catalog.plugins[0].versions[0].artifacts[0].asset_id = value;
+    try {
+      panelApi.validateCatalogDocument(catalog);
+      panelApi.validateRevocationsDocument(revocations);
+      panelApi.normalizePlugin(catalog.plugins[0]);
+      results.push(null);
+    } catch (error) { results.push(error.code || String(error)); }
+  }
+}
+console.log(JSON.stringify(results));
+'''
+        proc = subprocess.run([node, "-e", script, str(panel_path)], input=json.dumps({"catalog": catalog, "revocations": _revocations()}),
+                              capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), [None, "CATALOG_INVALID_REVISION", None, "REVOCATIONS_INVALID_REVISION",
+                                                   None, "INVALID_VERSION_RELEASE", None, "INVALID_ARTIFACT_IDENTITY"])
+
     def test_storage_catalog_builds_and_identity_check_uses_storage_metadata(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

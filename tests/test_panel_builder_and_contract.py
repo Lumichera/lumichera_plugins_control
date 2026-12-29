@@ -149,6 +149,62 @@ def _sample_public_verification(
 
 
 class PanelBuilderAndContractTest(unittest.TestCase):
+    def test_verification_counts_stay_in_browser_safe_range(self):
+        limit = 9007199254740991
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            catalog, revocations, public, site = (base / name for name in ("cat.json", "rev.json", "public.json", "site"))
+            catalog.write_text(json.dumps(_sample_catalog(1)), encoding="utf-8")
+            revocations.write_text(json.dumps(_sample_revocations(1)), encoding="utf-8")
+            for field in ("error_count", "warning_count"):
+                for value in (0, limit, limit + 1, limit + 2, -1, True):
+                    with self.subTest(field=field, value=value):
+                        summary = _sample_public_verification()
+                        summary[field] = value
+                        if field == "error_count" and value:
+                            summary["ok"] = False
+                        public.write_text(json.dumps(summary), encoding="utf-8")
+                        if type(value) is int and 0 <= value <= limit:
+                            built = build_panel(catalog_path=catalog, revocations_path=revocations,
+                                                verifications_path=public, output_dir=site)
+                            self.assertEqual(built["verification_count"], 1)
+                            verify_panel_output(site)
+                        else:
+                            with self.assertRaises(PanelBuildError) as error:
+                                build_panel(catalog_path=catalog, revocations_path=revocations,
+                                            verifications_path=public, output_dir=site)
+                            self.assertIn(field, str(error.exception))
+                            self.assertIn(str(limit), str(error.exception))
+
+    def test_verify_rejects_unsafe_verification_counts_with_matching_digest(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            catalog, revocations, public, site = (base / name for name in ("cat.json", "rev.json", "public.json", "site"))
+            catalog.write_text(json.dumps(_sample_catalog(1)), encoding="utf-8")
+            revocations.write_text(json.dumps(_sample_revocations(1)), encoding="utf-8")
+            public.write_text(json.dumps(_sample_public_verification()), encoding="utf-8")
+            for field in ("error_count", "warning_count", "plugin_id", "version", "duplicate"):
+                with self.subTest(field=field):
+                    build_panel(catalog_path=catalog, revocations_path=revocations,
+                                verifications_path=public, output_dir=site)
+                    path = site / "data" / "verifications.json"
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if field in ("error_count", "warning_count"):
+                        data["items"][0][field] = 9007199254740992
+                    elif field == "duplicate":
+                        data["items"].append(data["items"][0])
+                    else:
+                        data["items"][0][field] = "not valid"
+                    raw = json.dumps(data).encode("utf-8")
+                    path.write_bytes(raw)
+                    config_path = site / "panel-config.json"
+                    config = json.loads(config_path.read_text(encoding="utf-8"))
+                    config["integrity"]["verifications"].update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaises(PanelBuildError) as error:
+                        verify_panel_output(site)
+                    self.assertIn("重复" if field == "duplicate" else field, str(error.exception))
+
     def test_build_rejects_invalid_json_with_structured_errors(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

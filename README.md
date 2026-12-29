@@ -269,7 +269,7 @@ python -m app preview-panel --dir .\dist --port 8080
 
 ### 常用输入说明
 
-- 面板 JSON 文件必须符合严格 JSON 格式，不允许重复键、非标准常量或未配对的 Unicode 代理码位。签名目录和撤销清单仍按原始字节复制。
+- 面板 JSON 文件必须符合严格 JSON 格式，不允许重复键、非标准常量或未配对的 Unicode 代理码位。目录和撤销清单的 `revision`、目录中的 `release_id` 和 `asset_id` 须为 1 至 9007199254740991 的整数；公开摘要顶层的 `error_count` 和 `warning_count` 须为 0 至该上限的整数。签名目录和撤销清单仍按原始字节复制。
 - `catalog.json`（`format`: `lumichera-registry-catalog/1`）至少包含一个插件，每个版本需写明 `mode`、`channel`（正式版/预发布版）、提交 SHA、Release ID 和安装包信息（最低/最高服务版本不限时填 `null` 或 `""`）。
 - `revocations.json`（`format`: `lumichera-registry-revocations/1`）包含 `rules`（按插件、版本范围或文件 SHA-256 撤销）和 `releases`（已解除的规则编号）。两个文件的 `schema_version` 均为整数 `1`，并各自维护正整数 `revision`。
 - `--verifications`：传入 `verify-release --public-output` 生成的公开验包结果（可以是单个 JSON 文件、列表 JSON、带 `items` 的 JSON，或包含这些文件的目录）。信息与目录对不上的结果会被跳过并告警；若误传了 `--output` 完整报告，或同版本结果互相冲突，构建会失败。

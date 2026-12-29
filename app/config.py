@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+JS_MAX_SAFE_INTEGER = 9007199254740991
 
 # 扩展 Manifest 契约（schema_version 1）
 EXPAND_SCHEMA_VERSION = 1

@@ -269,7 +269,7 @@ python -m app preview-panel --dir .\dist --port 8080
 
 ### Input Options
 
-- Panel JSON files must be strict JSON without duplicate keys, nonstandard constants, or unpaired Unicode surrogates. Signed catalog and revocation files are still copied verbatim.
+- Panel JSON files must be strict JSON without duplicate keys, nonstandard constants, or unpaired Unicode surrogates. Catalog and revocations `revision`, and catalog `release_id` and `asset_id`, must be integers from 1 to 9007199254740991; top-level public summary `error_count` and `warning_count` must be integers from 0 to that limit. Signed catalog and revocation files are still copied verbatim.
 - `catalog.json` (`format`: `lumichera-registry-catalog/1`) must list at least one plugin. Each version declares `mode`, `channel` (stable/prerelease), commit SHA, release ID, and artifacts (`null` or `""` for unbounded service version limits).
 - `revocations.json` (`format`: `lumichera-registry-revocations/1`) contains `rules` (revoke by plugin, version range, or file SHA-256) and `releases` (lifted rule IDs). Both files use integer `schema_version: 1` and independent positive integer `revision` numbers.
 - `--verifications`: Reads public verification results from `verify-release --public-output` (single JSON, JSON array, `{ "items": [...] }`, or a directory scanned recursively). Unmatched entries are skipped with a warning; passing a full `--output` report or conflicting results for the same version fails the build.

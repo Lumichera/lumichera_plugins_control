@@ -302,12 +302,12 @@
           CATALOG_NOT_OBJECT: "catalog.json 根节点必须是 JSON 对象",
           CATALOG_INVALID_FORMAT: "catalog.json 的 format 无效（预期 {format}）",
           CATALOG_INVALID_SCHEMA: "catalog.json 的 schema_version 必须为整数 1",
-          CATALOG_INVALID_REVISION: "catalog.json 的 revision 必须是正整数",
+          CATALOG_INVALID_REVISION: "catalog.json 的 revision 必须是 1 至 9007199254740991 的整数",
           CATALOG_EMPTY_PLUGINS: "catalog.json 的 plugins 必须是非空数组",
           REVOCATIONS_NOT_OBJECT: "revocations.json 根节点必须是 JSON 对象",
           REVOCATIONS_INVALID_FORMAT: "revocations.json 的 format 无效（预期 {format}）",
           REVOCATIONS_INVALID_SCHEMA: "revocations.json 的 schema_version 必须为整数 1",
-          REVOCATIONS_INVALID_REVISION: "revocations.json 的 revision 必须是正整数",
+          REVOCATIONS_INVALID_REVISION: "revocations.json 的 revision 必须是 1 至 9007199254740991 的整数",
           REVOCATIONS_INVALID_RULES: "revocations.json 缺少有效的 rules 数组",
           REVOCATIONS_INVALID_RELEASES: "revocations.json 缺少有效的 releases 数组",
           REVOCATIONS_INVALID_RELEASE_ID: "revocations.json 的 releases 包含无效的规则 ID",
@@ -596,12 +596,12 @@
           CATALOG_NOT_OBJECT: "catalog.json root must be a JSON object",
           CATALOG_INVALID_FORMAT: "catalog.json has invalid format (expected {format})",
           CATALOG_INVALID_SCHEMA: "catalog.json schema_version must be integer 1",
-          CATALOG_INVALID_REVISION: "catalog.json revision must be a positive integer",
+          CATALOG_INVALID_REVISION: "catalog.json revision must be an integer from 1 to 9007199254740991",
           CATALOG_EMPTY_PLUGINS: "catalog.json plugins must be a non-empty array",
           REVOCATIONS_NOT_OBJECT: "revocations.json root must be a JSON object",
           REVOCATIONS_INVALID_FORMAT: "revocations.json has invalid format (expected {format})",
           REVOCATIONS_INVALID_SCHEMA: "revocations.json schema_version must be integer 1",
-          REVOCATIONS_INVALID_REVISION: "revocations.json revision must be a positive integer",
+          REVOCATIONS_INVALID_REVISION: "revocations.json revision must be an integer from 1 to 9007199254740991",
           REVOCATIONS_INVALID_RULES: "revocations.json is missing a valid rules array",
           REVOCATIONS_INVALID_RELEASES: "revocations.json is missing a valid releases array",
           REVOCATIONS_INVALID_RELEASE_ID: "revocations.json releases contains an invalid rule ID",
@@ -1561,7 +1561,7 @@
     if (!Number.isInteger(raw.schema_version) || raw.schema_version !== 1) {
       throw new LocalizedError("CATALOG_INVALID_SCHEMA");
     }
-    if (!Number.isInteger(raw.revision) || raw.revision < 1) {
+    if (!Number.isSafeInteger(raw.revision) || raw.revision < 1) {
       throw new LocalizedError("CATALOG_INVALID_REVISION");
     }
     if (!Array.isArray(raw.plugins) || raw.plugins.length === 0) {
@@ -1579,7 +1579,7 @@
     if (!Number.isInteger(raw.schema_version) || raw.schema_version !== 1) {
       throw new LocalizedError("REVOCATIONS_INVALID_SCHEMA");
     }
-    if (!Number.isInteger(raw.revision) || raw.revision < 1) {
+    if (!Number.isSafeInteger(raw.revision) || raw.revision < 1) {
       throw new LocalizedError("REVOCATIONS_INVALID_REVISION");
     }
     if (!Array.isArray(raw.rules)) {

@@ -480,6 +480,38 @@ class RegistrySyncPreviewTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("错误", stderr_buf.getvalue())
 
+    def test_signed_targets_with_unsafe_integers_fall_back(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            repo = _TestTufRepo(base / "site")
+            root_path = base / "1.root.json"
+            root_path.write_bytes(repo.root_bytes)
+            repo.publish(_make_catalog(1, version="1.0.0", release_id=464333270), _make_revocations(1))
+            server, url = _start_static_server(base / "site")
+            try:
+                first = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=base / "cache")
+                for field in ("catalog.revision", "revocations.revision", "release_id", "asset_id"):
+                    with self.subTest(field=field):
+                        catalog = json.loads(_make_catalog(2, version="1.0.0", release_id=464333270))
+                        revocations = json.loads(_make_revocations(2))
+                        if field == "catalog.revision":
+                            catalog["revision"] = 9007199254740992
+                        elif field == "revocations.revision":
+                            revocations["revision"] = 9007199254740992
+                        elif field == "release_id":
+                            catalog["plugins"][0]["versions"][0]["release_id"] = 9007199254740992
+                        else:
+                            catalog["plugins"][0]["versions"][0]["artifacts"][0]["asset_id"] = 9007199254740992
+                        repo.publish(json.dumps(catalog).encode("utf-8"), json.dumps(revocations).encode("utf-8"))
+                        result = sync_and_build_snapshot(registry_url=url, root_path=root_path, cache_dir=base / "cache")
+                        self.assertTrue(result.used_fallback)
+                        self.assertEqual(result.snapshot_id, first.snapshot_id)
+                        self.assertIn(field.split(".")[-1], result.fallback_reason)
+                        self.assertIn("9007199254740991", result.fallback_reason)
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_signed_targets_with_invalid_json_fall_back_to_valid_snapshot(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
